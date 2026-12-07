@@ -654,7 +654,8 @@ fn many_cursors_edit_in_one_pass() {
     d.undo();
     d.undo();
     assert!(d.text().starts_with("item 0\n"));
-    assert!(started.elapsed().as_millis() < 5000, "{:?}", started.elapsed());
+    // An unoptimised build on a slow CI machine took 6 s; a quadratic pass would take minutes.
+    assert!(started.elapsed().as_millis() < 30_000, "{:?}", started.elapsed());
 }
 
 #[test]
