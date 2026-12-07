@@ -689,13 +689,17 @@ impl TerminalView {
                     } else if modifiers.ctrl && matches!(key, egui::Key::C | egui::Key::U) {
                         self.prompt_col = None;
                         self.cache.typed_line.clear();
-                    } else if key == egui::Key::Enter && !modifiers.shift && !modifiers.ctrl && !modifiers.alt && !modifiers.command {
-                        if let Some(files) = self.take_nano_command().filter(|_| self.intercept_nano) {
-                            // Cancel the typed command line in the remote shell and open the file(s) in Tether's editor.
-                            out.input.push(0x03);
-                            out.open_files.extend(files);
-                            continue;
-                        }
+                    } else if key == egui::Key::Enter
+                        && !modifiers.shift
+                        && !modifiers.ctrl
+                        && !modifiers.alt
+                        && !modifiers.command
+                        && let Some(files) = self.take_nano_command().filter(|_| self.intercept_nano)
+                    {
+                        // Cancel the typed command line in the remote shell and open the file(s) in Tether's editor.
+                        out.input.push(0x03);
+                        out.open_files.extend(files);
+                        continue;
                     }
                     let font = settings::snapshot().terminal.font_size();
                     let is = |a: Action| !keybindings::is_recording() && keybindings::binding(a).is_some_and(|b| b.matches(key, modifiers));

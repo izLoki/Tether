@@ -103,7 +103,7 @@ pub fn discover() -> Vec<Candidate> {
 fn last_used_profile() -> Option<PathBuf> {
     let key = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).open_subkey(r"Software\Bitvise\BvSshClient").ok()?;
     let raw = key.get_raw_value("LastUsedProfile").ok()?;
-    let units: Vec<u16> = raw.bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+    let units: Vec<u16> = raw.bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
     Some(PathBuf::from(String::from_utf16_lossy(&units)))
 }
 
