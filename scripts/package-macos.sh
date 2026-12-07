@@ -22,7 +22,7 @@ bundle="$staging/Tether.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources" "$staging/Tether.iconset" dist
 cp "target/$target/release/tether" "$bundle/Contents/MacOS/tether"
 chmod 755 "$bundle/Contents/MacOS/tether"
-lipo -verify_arch "$lipo_arch" "$bundle/Contents/MacOS/tether"
+lipo "$bundle/Contents/MacOS/tether" -verify_arch "$lipo_arch"
 python3 - "$bundle/Contents/Info.plist" "$version" <<'PY'
 import plistlib, sys
 with open(sys.argv[1], 'wb') as out:
