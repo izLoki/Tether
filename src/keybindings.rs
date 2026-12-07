@@ -6,6 +6,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use eframe::egui::{self, Key, Modifiers};
 use serde::{Deserialize, Serialize};
 
+mod context;
+pub mod editor;
+
+pub use context::{Context, EditorShadow, conflicts, editor_focused, note_editor_focus, overlaps};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Action {
     ToggleSidebar,
@@ -49,6 +54,59 @@ pub enum Action {
     FocusSessionsView,
     FocusWorkspacesView,
     ResetLayout,
+    // The text editor (`keybindings::editor` has their titles and default keys).
+    EditorSave,
+    EditorUndo,
+    EditorRedo,
+    EditorRedoAlt,
+    EditorFind,
+    EditorReplace,
+    EditorFindNext,
+    EditorFindPrevious,
+    EditorMatchCase,
+    EditorWholeWord,
+    EditorRegex,
+    EditorFindInSelection,
+    EditorPreserveCase,
+    EditorReplaceOne,
+    EditorReplaceAll,
+    EditorGotoLine,
+    EditorSelectAll,
+    EditorSelectLine,
+    EditorExpandSelection,
+    EditorShrinkSelection,
+    EditorAddNextOccurrence,
+    EditorSkipOccurrence,
+    EditorSelectAllOccurrences,
+    EditorChangeAllOccurrences,
+    EditorAddCursorAbove,
+    EditorAddCursorBelow,
+    EditorColumnSelectLeft,
+    EditorColumnSelectRight,
+    EditorColumnSelectUp,
+    EditorColumnSelectDown,
+    EditorMoveLinesUp,
+    EditorMoveLinesDown,
+    EditorCopyLinesUp,
+    EditorCopyLinesDown,
+    EditorDeleteLines,
+    EditorInsertLineBelow,
+    EditorInsertLineAbove,
+    EditorIndent,
+    EditorOutdent,
+    EditorLineComment,
+    EditorBlockComment,
+    EditorJumpToBracket,
+    EditorJoinLines,
+    EditorUppercase,
+    EditorLowercase,
+    EditorTrimWhitespace,
+    EditorSortAscending,
+    EditorSortDescending,
+    EditorWordWrap,
+    EditorZoomIn,
+    EditorZoomOut,
+    EditorZoomReset,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,10 +116,11 @@ pub enum Group {
     Panes,
     Terminal,
     Sftp,
+    Editor,
 }
 
 impl Group {
-    pub const ALL: [Group; 5] = [Group::General, Group::Sessions, Group::Panes, Group::Terminal, Group::Sftp];
+    pub const ALL: [Group; 6] = [Group::General, Group::Sessions, Group::Panes, Group::Terminal, Group::Sftp, Group::Editor];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -70,12 +129,13 @@ impl Group {
             Group::Panes => "Panes & layout",
             Group::Terminal => "Terminal",
             Group::Sftp => "SFTP",
+            Group::Editor => "Text editor",
         }
     }
 }
 
 impl Action {
-    pub const ALL: [Action; 41] = [
+    pub const ALL: [Action; 93] = [
         Action::CommandPalette,
         Action::ToggleSidebar,
         Action::ToggleSecondarySidebar,
@@ -117,9 +177,64 @@ impl Action {
         Action::MoveSidebar,
         Action::ResetLayout,
         Action::RenameTab,
+        Action::EditorSave,
+        Action::EditorUndo,
+        Action::EditorRedo,
+        Action::EditorRedoAlt,
+        Action::EditorFind,
+        Action::EditorReplace,
+        Action::EditorFindNext,
+        Action::EditorFindPrevious,
+        Action::EditorMatchCase,
+        Action::EditorWholeWord,
+        Action::EditorRegex,
+        Action::EditorFindInSelection,
+        Action::EditorPreserveCase,
+        Action::EditorReplaceOne,
+        Action::EditorReplaceAll,
+        Action::EditorGotoLine,
+        Action::EditorSelectAll,
+        Action::EditorSelectLine,
+        Action::EditorExpandSelection,
+        Action::EditorShrinkSelection,
+        Action::EditorAddNextOccurrence,
+        Action::EditorSkipOccurrence,
+        Action::EditorSelectAllOccurrences,
+        Action::EditorChangeAllOccurrences,
+        Action::EditorAddCursorAbove,
+        Action::EditorAddCursorBelow,
+        Action::EditorColumnSelectLeft,
+        Action::EditorColumnSelectRight,
+        Action::EditorColumnSelectUp,
+        Action::EditorColumnSelectDown,
+        Action::EditorMoveLinesUp,
+        Action::EditorMoveLinesDown,
+        Action::EditorCopyLinesUp,
+        Action::EditorCopyLinesDown,
+        Action::EditorDeleteLines,
+        Action::EditorInsertLineBelow,
+        Action::EditorInsertLineAbove,
+        Action::EditorIndent,
+        Action::EditorOutdent,
+        Action::EditorLineComment,
+        Action::EditorBlockComment,
+        Action::EditorJumpToBracket,
+        Action::EditorJoinLines,
+        Action::EditorUppercase,
+        Action::EditorLowercase,
+        Action::EditorTrimWhitespace,
+        Action::EditorSortAscending,
+        Action::EditorSortDescending,
+        Action::EditorWordWrap,
+        Action::EditorZoomIn,
+        Action::EditorZoomOut,
+        Action::EditorZoomReset,
     ];
 
     pub fn title(self) -> &'static str {
+        if let Some(row) = editor::row_of(self) {
+            return row.title;
+        }
         match self {
             Action::ToggleSidebar => "Toggle primary side bar",
             Action::ToggleSecondarySidebar => "Toggle secondary side bar",
@@ -162,10 +277,15 @@ impl Action {
             Action::RenameTab => "Rename tab",
             Action::PrevPrompt => "Previous command (prompt)",
             Action::NextPrompt => "Next command (prompt)",
+            // Editor actions returned above.
+            _ => "",
         }
     }
 
     pub fn group(self) -> Group {
+        if editor::row_of(self).is_some() {
+            return Group::Editor;
+        }
         match self {
             Action::CommandPalette
             | Action::ToggleSidebar
@@ -201,10 +321,15 @@ impl Action {
             | Action::ResetLayout => Group::Panes,
             Action::FontBigger | Action::FontSmaller | Action::FontReset | Action::PrevPrompt | Action::NextPrompt => Group::Terminal,
             Action::SftpBack | Action::SftpForward | Action::SftpUp | Action::SftpRefresh => Group::Sftp,
+            _ => Group::Editor,
         }
     }
 
     pub fn default_binding(self) -> Option<Binding> {
+        if let Some(row) = editor::row_of(self) {
+            let mac = cfg!(target_os = "macos");
+            return row.keys(mac).binding(mac);
+        }
         let cs = |k| Some(Binding::primary(k, true, false));
         let c = |k| Some(Binding::primary(k, false, false));
         let a = |k| Some(Binding::new(k, false, false, true));
@@ -283,6 +408,7 @@ impl Action {
             Action::FocusPaneDown => sa(Key::ArrowDown),
             Action::ZoomPane => cs(Key::Enter),
             Action::CycleTabPosition | Action::MoveSidebar | Action::RenameTab => None,
+            _ => None,
         }
     }
 }
@@ -300,11 +426,15 @@ pub struct Binding {
     pub shift: bool,
     #[serde(default)]
     pub alt: bool,
+    /// Second key press of a chord (`Ctrl+K Ctrl+D`); absent for a single shortcut and in
+    /// settings written before chords existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chord: Option<Box<Binding>>,
 }
 
 impl Binding {
     pub fn new(key: Key, ctrl: bool, shift: bool, alt: bool) -> Self {
-        Self { key: key.name().to_string(), ctrl, mac_cmd: false, shift, alt }
+        Self { key: key.name().to_string(), ctrl, mac_cmd: false, shift, alt, chord: None }
     }
 
     /// Platform application modifier. Control stays independently bindable.
@@ -318,6 +448,17 @@ impl Binding {
         let mut binding = Self::new(key, m.ctrl, m.shift, m.alt);
         binding.mac_cmd = m.mac_cmd;
         binding
+    }
+
+    /// This shortcut followed by a second key press.
+    pub fn then(mut self, second: Binding) -> Self {
+        self.chord = Some(Box::new(second));
+        self
+    }
+
+    /// The first key press (the binding itself unless it is a chord).
+    pub fn first(&self) -> Binding {
+        Binding { chord: None, ..self.clone() }
     }
 
     pub fn egui_key(&self) -> Option<Key> {
@@ -344,6 +485,11 @@ impl Binding {
 
     /// Key caps for display: `["Ctrl", "Shift", "D"]`.
     pub fn caps(&self) -> Vec<String> {
+        self.caps_for(cfg!(target_os = "macos"))
+    }
+
+    /// Key caps as shown on macOS (`mac`) or on Windows / Linux.
+    pub fn caps_for(&self, mac: bool) -> Vec<String> {
         let mut out = Vec::new();
         if self.ctrl {
             out.push("Ctrl".to_string());
@@ -352,17 +498,29 @@ impl Binding {
             out.push("⌘".to_string());
         }
         if self.alt {
-            out.push(if cfg!(target_os = "macos") { "Option" } else { "Alt" }.to_string());
+            out.push(if mac { "Option" } else { "Alt" }.to_string());
         }
         if self.shift {
             out.push("Shift".to_string());
         }
         out.push(self.egui_key().map_or_else(|| self.key.clone(), key_label));
+        if let Some(second) = &self.chord {
+            out.extend(second.caps_for(mac));
+        }
         out
     }
 
     pub fn label(&self) -> String {
-        self.caps().join("+")
+        self.label_for(cfg!(target_os = "macos"))
+    }
+
+    /// `Ctrl+Shift+D`; a chord reads `Ctrl+K Ctrl+D`.
+    pub fn label_for(&self, mac: bool) -> String {
+        let first = self.first().caps_for(mac).join("+");
+        match &self.chord {
+            Some(second) => format!("{first} {}", second.label_for(mac)),
+            None => first,
+        }
     }
 }
 
@@ -447,11 +605,6 @@ pub fn pressed_in(i: &egui::InputState, action: Action) -> bool {
     }
     let Some(b) = binding(action) else { return false };
     i.events.iter().any(|e| matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. } if b.matches(*key, *modifiers)))
-}
-
-/// Other actions already using `binding`.
-pub fn conflicts(action: Action, binding: &Binding) -> Vec<Action> {
-    Action::ALL.into_iter().filter(|a| *a != action && self::binding(*a).as_ref() == Some(binding)).collect()
 }
 
 /// `settings.keybindings`, read leniently: an entry for an action this version doesn't
@@ -543,17 +696,30 @@ mod tests {
 
     #[test]
     fn every_action_has_metadata_and_unique_defaults() {
+        // Editor shortcuts are their own table (they may equal an app shortcut).
         let mut seen = std::collections::HashSet::new();
         for a in Action::ALL {
-            assert!(!a.title().is_empty());
+            assert!(!a.title().is_empty(), "{a:?}");
+            assert_eq!(Action::ALL.iter().filter(|b| **b == a).count(), 1, "{a:?} listed once");
             if let Some(b) = a.default_binding() {
                 assert!(b.egui_key().is_some(), "{a:?}");
-                assert!(seen.insert(b.label()), "duplicate default {}", b.label());
+                assert!(seen.insert((a.context() == Context::Editor, b.label())), "duplicate default {}", b.label());
+                assert!(conflicts(a, &b).is_empty(), "{a:?}");
             }
         }
         for g in Group::ALL {
             assert!(Action::ALL.iter().any(|a| a.group() == g));
         }
+    }
+
+    #[test]
+    fn contexts_split_the_binding_table() {
+        assert_eq!(Action::CloseTab.context(), Context::Global);
+        assert_eq!(Action::FontBigger.context(), Context::Terminal);
+        assert_eq!(Action::SftpUp.context(), Context::Sftp);
+        assert_eq!(Action::EditorFind.context(), Context::Editor);
+        assert!(Action::CloseTab.clashes_with(Action::SftpUp) && Action::EditorFind.clashes_with(Action::EditorSave));
+        assert!(!Action::EditorDeleteLines.clashes_with(Action::KeyManager));
     }
 
     #[test]

@@ -44,6 +44,11 @@ impl TetherApp {
         for p in &hosts {
             r.add(Entry::new("Host", format!("Connect to {}", p.display_name()), Command::Connect(p.id)).detail(p.address()));
         }
+        // Text editor actions, while an editor tab is the focused one.
+        let editing = matches!(self.dock.find_active_focused(), Some((_, Tab { body: TabBody::Editor(_), .. })));
+        for a in Action::ALL.into_iter().filter(|a| editing && a.group() == Group::Editor) {
+            r.add(Entry::action(category(a.group()), a));
+        }
         for a in Action::ALL {
             // The "Focus … view" entries below cover these.
             let view_focus = matches!(a, Action::FocusSessionsView | Action::FocusWorkspacesView);
@@ -243,6 +248,12 @@ impl TetherApp {
                 }
             }
             Action::FontBigger | Action::FontSmaller | Action::FontReset | Action::SftpBack | Action::SftpForward | Action::SftpUp | Action::SftpRefresh => {}
+            // Text editor actions go to the focused editor tab.
+            _ => {
+                if let Some((_, Tab { body: TabBody::Editor(view), .. })) = self.dock.find_active_focused() {
+                    view.run_action(a);
+                }
+            }
         }
     }
 }
@@ -254,10 +265,11 @@ fn category(g: Group) -> &'static str {
         Group::Panes => "Pane",
         Group::Terminal => "Terminal",
         Group::Sftp => "SFTP",
+        Group::Editor => "Editor",
     }
 }
 
 /// Actions handled globally (others are left to the widget that has focus or hover).
 pub(super) fn is_global(a: Action) -> bool {
-    !matches!(a, Action::FontBigger | Action::FontSmaller | Action::FontReset | Action::PrevPrompt | Action::NextPrompt) && a.group() != Group::Sftp
+    a.context() == crate::keybindings::Context::Global
 }

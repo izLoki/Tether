@@ -38,7 +38,7 @@ impl SftpView {
                 Ok(bytes) => match remote_edit::decode(&bytes) {
                     Ok(_) => {
                         let pipeline_kb = profile.pipeline_kb;
-                        commands::push(AppCommand::OpenEditor(Box::new(EditorDoc { profile, remote_path: path, bytes, sftp, pipeline_kb })));
+                        commands::push(AppCommand::OpenEditor(Box::new(EditorDoc { profile, remote_path: path, bytes, sftp: Some(sftp), pipeline_kb })));
                         None
                     }
                     Err(r) => Some(r),

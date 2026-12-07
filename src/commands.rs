@@ -13,8 +13,9 @@ pub struct EditorDoc {
     pub remote_path: String,
     /// File contents as downloaded (decoded by the editor).
     pub bytes: Vec<u8>,
-    /// Session used to save the file back.
-    pub sftp: Arc<Sftp>,
+    /// Session used to save the file back; `None` for a scratch document that has no
+    /// server (UI tests, QA), where Save does nothing.
+    pub sftp: Option<Arc<Sftp>>,
     /// Remote pipeline size (KiB) of the host.
     pub pipeline_kb: u32,
 }

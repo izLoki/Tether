@@ -212,7 +212,7 @@ fn action_keywords(a: Action) -> &'static str {
         Action::NextAttention => "agent waiting jump",
         Action::ToggleAgents => "ai claude",
         Action::ToggleCodex => "ai codex openai",
-        _ => "",
+        _ => crate::keybindings::editor::row_of(a).map_or("", |r| r.keywords),
     }
 }
 
