@@ -11,7 +11,10 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 /// Claude Code hook events we listen to (`PreToolUse` would fire on every tool call).
-pub const CLAUDE_EVENTS: [&str; 5] = ["SessionStart", "UserPromptSubmit", "Notification", "Stop", "SubagentStop"];
+pub const CLAUDE_EVENTS: [&str; 6] = ["SessionStart", "UserPromptSubmit", "Notification", "Stop", "SubagentStart", "SubagentStop"];
+/// Added later (it tells background subagents apart from a finished turn): settings
+/// written before still count as installed, and tracking works without it.
+const CLAUDE_OPTIONAL_EVENTS: [&str; 1] = ["SubagentStart"];
 /// Seconds Claude Code may wait for our hook (it returns within 300 ms anyway).
 const HOOK_TIMEOUT_SECS: u64 = 5;
 
@@ -141,7 +144,7 @@ pub fn unmerge_claude(settings: &Value) -> Value {
 
 /// Whether every event we need has a hook of ours.
 pub fn claude_installed(settings: &Value) -> bool {
-    CLAUDE_EVENTS.iter().all(|event| {
+    CLAUDE_EVENTS.iter().filter(|event| !CLAUDE_OPTIONAL_EVENTS.contains(event)).all(|event| {
         settings
             .pointer(&format!("/hooks/{event}"))
             .and_then(Value::as_array)
@@ -450,6 +453,14 @@ mod tests {
         assert_eq!(stop[0]["hooks"][0]["command"], "say done");
         assert_eq!(stop[1]["hooks"][0]["command"], "\"C:/Program Files/tether/tether.exe\" hook claude Stop");
         assert_eq!(merged["hooks"]["PreToolUse"], user_settings()["hooks"]["PreToolUse"]);
+        assert_eq!(merged["hooks"]["SubagentStart"][0]["hooks"][0]["command"], "\"C:/Program Files/tether/tether.exe\" hook claude SubagentStart");
+        // Hooks written before SubagentStart was added still count; installing again adds it.
+        let mut older = merged.clone();
+        older["hooks"].as_object_mut().unwrap().shift_remove("SubagentStart");
+        assert!(claude_installed(&older));
+        assert_eq!(merge_claude(&older, &exe()).unwrap()["hooks"]["SubagentStart"], merged["hooks"]["SubagentStart"]);
+        older["hooks"].as_object_mut().unwrap().shift_remove("Stop");
+        assert!(!claude_installed(&older));
         // Key order is kept (serde_json preserve_order): the user's keys first.
         let keys: Vec<&String> = merged.as_object().unwrap().keys().collect();
         assert_eq!(keys, ["model", "permissions", "hooks", "statusLine"]);

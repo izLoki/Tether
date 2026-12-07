@@ -14,8 +14,13 @@ pub struct Launcher {
     pub path: PathBuf,
 }
 
-const CANDIDATES: [(AgentKind, &str); 4] =
-    [(AgentKind::Claude, "claude"), (AgentKind::Codex, "codex"), (AgentKind::Gemini, "gemini"), (AgentKind::OpenCode, "opencode")];
+const CANDIDATES: [(AgentKind, &str); 5] = [
+    (AgentKind::Claude, "claude"),
+    (AgentKind::Codex, "codex"),
+    (AgentKind::Gemini, "gemini"),
+    (AgentKind::OpenCode, "opencode"),
+    (AgentKind::Prisma, "prisma"),
+];
 
 static FOUND: OnceLock<Vec<Launcher>> = OnceLock::new();
 
@@ -24,7 +29,8 @@ pub fn available() -> &'static [Launcher] {
     FOUND.get_or_init(|| {
         let dirs = crate::platform::executable_dirs();
         let exts = executable_extensions();
-        CANDIDATES.iter().filter_map(|(kind, cmd)| find(dirs, cmd, &exts).map(|path| Launcher { kind: *kind, command: cmd, path })).collect()
+        let found = CANDIDATES.iter().filter_map(|(kind, cmd)| find(dirs, cmd, &exts).map(|path| Launcher { kind: *kind, command: cmd, path }));
+        found.filter(|l| l.kind != AgentKind::Prisma || is_prisma_code(&l.path)).collect()
     })
 }
 
@@ -46,6 +52,13 @@ fn executable_extensions() -> Vec<String> {
     }
     let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
     pathext.split(';').filter(|e| !e.is_empty()).map(|e| e.to_ascii_lowercase()).collect()
+}
+
+/// Whether the `prisma` first on `PATH` is Prisma Code's launcher (`~/.prisma/bin/`):
+/// the Prisma ORM CLI has the same name, and typing `prisma` would start that instead.
+fn is_prisma_code(path: &Path) -> bool {
+    let mut dirs = path.parent().into_iter().flat_map(Path::ancestors).filter_map(|d| d.file_name());
+    dirs.next().is_some_and(|d| d.eq_ignore_ascii_case("bin")) && dirs.next().is_some_and(|d| d.eq_ignore_ascii_case(".prisma"))
 }
 
 pub fn find(dirs: &[PathBuf], name: &str, exts: &[String]) -> Option<PathBuf> {
@@ -72,5 +85,16 @@ mod tests {
         assert_eq!(find(&dirs, "claude", &exts), Some(b.path().join("claude.cmd")), "a folder named claude.exe is not a program");
         assert_eq!(find(&dirs, "codex", &[String::new()]), Some(a.path().join("codex")));
         assert_eq!(find(&dirs, "gemini", &exts), None);
+    }
+
+    #[test]
+    fn only_prisma_codes_own_launcher_is_offered() {
+        assert!(is_prisma_code(Path::new("/home/me/.prisma/bin/prisma")));
+        #[cfg(windows)]
+        assert!(is_prisma_code(Path::new(r"C:\Users\me\.Prisma\bin\prisma.cmd")));
+        // The ORM's shim, wherever npm put it.
+        assert!(!is_prisma_code(Path::new("/app/node_modules/.bin/prisma")));
+        assert!(!is_prisma_code(Path::new("/usr/local/bin/prisma")));
+        assert!(!is_prisma_code(Path::new("prisma")));
     }
 }

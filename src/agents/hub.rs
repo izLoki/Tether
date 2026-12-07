@@ -262,7 +262,7 @@ impl AgentHub {
                 session.cwd.clone_from(&session.seen_cwd);
             }
             let usage = snap.as_ref().and_then(|s| s.per_tab.get(&t.uid));
-            let sample = usage.and_then(|u| snap.as_ref().map(|s| (u.agent, s.at.unwrap_or(now))));
+            let sample = usage.and_then(|u| snap.as_ref().map(|s| Sample { agent: u.agent, at: s.at.unwrap_or(now), launcher: u.launcher }));
             let subprocs_busy = usage.is_some_and(|u| u.subprocs_busy);
             if session.seen_cwd.is_none()
                 && session.hook_kind.is_none()
@@ -450,21 +450,37 @@ fn hash_of(value: &impl Hash) -> u64 {
     h.finish()
 }
 
+/// What the resource monitor last saw in a terminal's process tree.
+#[derive(Debug, Clone, Copy)]
+struct Sample {
+    agent: Option<AgentKind>,
+    at: Instant,
+    /// An interpreter (node, python, ...) runs there: a script we could not name may be it.
+    launcher: bool,
+}
+
 /// Picks the session's agent: what runs in its process tree, else what its hooks said
-/// (until a newer process sample shows the agent gone).
-fn update_kind(session: &mut Session, sample: Option<(Option<AgentKind>, Instant)>) {
-    let gone_after_hook = matches!((sample, session.hook_at), (Some((None, at)), Some(h)) if at > h + HOOK_GRACE);
+/// (until a newer process sample shows the agent gone). An agent that reports natively
+/// is the exception: its own word wins over the process tree, until it says it ended or
+/// a newer sample shows neither it nor any interpreter that could be running it.
+fn update_kind(session: &mut Session, sample: Option<Sample>) {
+    let native = session.hook_kind.filter(|k| k.reports_natively());
+    let newer = sample.filter(|s| session.hook_at.is_some_and(|h| s.at > h + HOOK_GRACE));
+    let gone_after_hook = newer.is_some_and(|s| if native.is_some() { s.agent != native && !s.launcher } else { s.agent.is_none() });
     if gone_after_hook {
         session.hook_kind = None;
         session.hook_at = None;
     }
-    let kind = sample.and_then(|(k, _)| k).or(session.hook_kind);
+    let native = native.filter(|_| !gone_after_hook);
+    let kind = native.or(sample.and_then(|s| s.agent)).or(session.hook_kind);
     if kind.is_none() && session.kind.is_some() {
         // The agent quit: forget its state, the shell is just a shell again.
         let now = Instant::now();
         session.tracker = Tracker::new(now);
         session.cwd = None;
     }
+    // Only an agent whose own reports identified it is trusted over the heuristics.
+    session.tracker.set_native(native.is_some());
     session.kind = kind;
 }
 
@@ -483,20 +499,38 @@ fn settle_done(session: &mut Session, window_focused: bool, now: Instant) -> Opt
 }
 
 fn apply_hook(session: &mut Session, msg: &IpcMessage, now: Instant) -> Option<AgentState> {
-    let kind = HookKind::parse(&msg.event, msg.notification_type.as_deref(), msg.message.as_deref())?;
-    if let Some(agent) = AgentKind::from_id(&msg.agent) {
+    let agent = AgentKind::from_id(&msg.agent);
+    let native = agent.is_some_and(AgentKind::reports_natively);
+    // An event we do not know (a newer agent) changes nothing, except for an agent that
+    // reports natively: any message of its own says who runs in this terminal.
+    let kind = HookKind::parse(&msg.event, msg.notification_type.as_deref(), msg.message.as_deref());
+    if let Some(agent) = agent.filter(|_| kind.is_some() || native) {
         session.hook_kind = Some(agent);
         session.hook_at = Some(now);
-        session.kind.get_or_insert(agent);
+        if native {
+            // Its own word wins over whatever the process tree looked like.
+            session.kind = Some(agent);
+        } else {
+            session.kind.get_or_insert(agent);
+        }
+        session.tracker.set_native(native);
     }
+    let kind = kind?;
     if msg.cwd.is_some() {
         session.cwd.clone_from(&msg.cwd);
     }
     let message = match kind {
+        HookKind::SubagentStop if native => msg.message.clone().or_else(|| Some("Subagent finished".to_string())),
         HookKind::SubagentStop => Some("Subagent finished".to_string()),
         _ => msg.message.clone(),
     };
-    session.tracker.apply(Event::Hook { kind, message }, now).map(|(_, to)| to)
+    let to = session.tracker.apply(Event::Hook { kind: kind.clone(), message }, now).map(|(_, to)| to);
+    if native && kind == HookKind::SessionEnd {
+        // It said it ended: the process tree decides again what runs here.
+        session.hook_kind = None;
+        session.hook_at = None;
+    }
+    to
 }
 
 fn push_alert(alerts: &mut Vec<Alert>, uid: u64, session: &mut Session, to: AgentState, now: Instant) {
@@ -550,7 +584,8 @@ mod tests {
         });
         assert_eq!(apply_hook(&mut s, &perm, now), Some(AgentState::NeedsPermission));
         assert_eq!(s.tracker.message.as_deref(), Some("Claude needs your permission to use Bash"));
-        assert_eq!(apply_hook(&mut s, &msg("PreToolUse", |_| {}), now), None, "unknown events are ignored");
+        assert_eq!(apply_hook(&mut s, &msg("PreCompact", |_| {}), now), None, "unknown events are ignored");
+        assert_eq!(s.tracker.state, AgentState::NeedsPermission);
         let mut alerts = Vec::new();
         push_alert(&mut alerts, 1, &mut s, AgentState::NeedsPermission, now);
         push_alert(&mut alerts, 1, &mut s, AgentState::Done, now + Duration::from_millis(500));
@@ -580,18 +615,19 @@ mod tests {
     fn agent_kind_follows_the_process_tree() {
         let t0 = Instant::now();
         let mut s = Session::new("tag".into(), 0, 0, t0);
-        update_kind(&mut s, Some((Some(AgentKind::Codex), t0)));
+        let sample = |agent, at| Some(Sample { agent, at, launcher: false });
+        update_kind(&mut s, sample(Some(AgentKind::Codex), t0));
         assert_eq!(s.kind, Some(AgentKind::Codex));
         s.tracker.apply(Event::Bell, t0);
-        update_kind(&mut s, Some((None, t0)));
+        update_kind(&mut s, sample(None, t0));
         assert_eq!(s.kind, None);
         assert_eq!(s.tracker.state, AgentState::Idle, "state is reset when the agent quits");
         // A hook seen before the next process sample keeps the session alive...
         apply_hook(&mut s, &msg("SessionStart", |_| {}), t0);
-        update_kind(&mut s, Some((None, t0 + Duration::from_secs(1))));
+        update_kind(&mut s, sample(None, t0 + Duration::from_secs(1)));
         assert_eq!(s.kind, Some(AgentKind::Claude));
         // ...until a sample well after the hook shows no agent.
-        update_kind(&mut s, Some((None, t0 + Duration::from_secs(10))));
+        update_kind(&mut s, sample(None, t0 + Duration::from_secs(10)));
         assert_eq!(s.kind, None);
     }
 
@@ -631,5 +667,82 @@ mod tests {
         assert_eq!(exit_code(&LinkState::Closed("Process exited with code 2".into())), Some(2));
         assert_eq!(exit_code(&LinkState::Closed("Closed".into())), None);
         assert_eq!(exit_code(&LinkState::Connected), None);
+    }
+
+    fn prisma(event: &str, extra: impl FnOnce(&mut IpcMessage)) -> IpcMessage {
+        msg(event, |m| {
+            m.agent = "prisma".into();
+            m.agent_session = Some("pf-7c1e".into());
+            extra(m);
+        })
+    }
+
+    #[test]
+    fn prisma_code_reports_drive_its_session() {
+        let now = Instant::now();
+        let at = |s: u64| now + Duration::from_secs(s);
+        let mut s = Session::new("tag".into(), 0, 0, now);
+        assert_eq!(apply_hook(&mut s, &prisma("SessionStart", |_| {}), now), None);
+        assert_eq!((s.kind, s.tracker.state, s.tracker.hooked), (Some(AgentKind::Prisma), AgentState::Idle, true));
+        assert_eq!(apply_hook(&mut s, &prisma("UserPromptSubmit", |m| m.message = Some("restart lobby-2".into())), at(1)), Some(AgentState::Working));
+        assert_eq!(apply_hook(&mut s, &prisma("PreToolUse", |m| m.tool = Some("server_restart".into())), at(2)), None);
+        for (kind, state) in [
+            ("permission_prompt", AgentState::NeedsPermission),
+            ("approval", AgentState::NeedsPermission),
+            ("confirm", AgentState::NeedsPermission),
+            ("question", AgentState::NeedsInput),
+        ] {
+            let ask = prisma("Notification", |m| {
+                m.notification_type = Some(kind.into());
+                m.message = Some(format!("{kind}: restart production?"));
+            });
+            assert_eq!(apply_hook(&mut s, &ask, at(3)), Some(state), "{kind}");
+            let mut alerts = Vec::new();
+            s.last_alert = None;
+            push_alert(&mut alerts, 7, &mut s, state, at(3));
+            assert_eq!((alerts[0].kind, alerts[0].state, alerts[0].from_terminal), (AgentKind::Prisma, state, false), "{kind} alerts like a permission prompt");
+            assert_eq!(alerts[0].message.as_deref(), Some(format!("{kind}: restart production?").as_str()));
+            assert_eq!(apply_hook(&mut s, &prisma("PostToolUse", |_| {}), at(4)), Some(AgentState::Working));
+        }
+        // The reply is out but sub-sessions run: heartbeats keep it working, Stop ends it.
+        let beat = prisma("Working", |m| m.message = Some("2 sub-sessions running".into()));
+        assert_eq!(apply_hook(&mut s, &beat, at(5)), None);
+        assert_eq!(apply_hook(&mut s, &prisma("SubagentStop", |m| m.message = Some("lobby-2 restarted".into())), at(6)), None);
+        assert_eq!(s.tracker.message.as_deref(), Some("lobby-2 restarted"));
+        assert_eq!(s.tracker.state, AgentState::Working);
+        assert_eq!(apply_hook(&mut s, &prisma("Stop", |m| m.message = Some("Both servers are back.".into())), at(20)), Some(AgentState::Done));
+        // Events added later are ignored, and still say whose terminal this is.
+        let mut fresh = Session::new("tag".into(), 0, 0, now);
+        assert_eq!(apply_hook(&mut fresh, &prisma("PlanUpdated", |_| {}), now), None);
+        assert_eq!((fresh.kind, fresh.tracker.state, fresh.tracker.hooked), (Some(AgentKind::Prisma), AgentState::Idle, false));
+        let unknown_type = prisma("Notification", |m| m.notification_type = Some("fyi".into()));
+        assert_eq!(apply_hook(&mut fresh, &unknown_type, now), None);
+        assert_eq!(fresh.tracker.state, AgentState::Idle);
+    }
+
+    #[test]
+    fn a_prisma_report_wins_over_the_process_tree() {
+        let t0 = Instant::now();
+        let sample = |agent, secs: u64, launcher| Some(Sample { agent, at: t0 + Duration::from_secs(secs), launcher });
+        let mut s = Session::new("tag".into(), 0, 0, t0);
+        // The tree shows another agent (Prisma Code runs one as a child), or only `node`.
+        update_kind(&mut s, sample(Some(AgentKind::Claude), 0, true));
+        assert_eq!(s.kind, Some(AgentKind::Claude));
+        apply_hook(&mut s, &prisma("UserPromptSubmit", |_| {}), t0);
+        assert_eq!(s.kind, Some(AgentKind::Prisma));
+        update_kind(&mut s, sample(Some(AgentKind::Claude), 60, true));
+        assert_eq!(s.kind, Some(AgentKind::Prisma));
+        update_kind(&mut s, sample(None, 120, true));
+        assert_eq!((s.kind, s.tracker.state), (Some(AgentKind::Prisma), AgentState::Working), "an unrecognised node script is still it");
+        // It says it ended: the tree decides again.
+        apply_hook(&mut s, &prisma("SessionEnd", |_| {}), t0 + Duration::from_secs(130));
+        update_kind(&mut s, sample(None, 131, false));
+        assert_eq!(s.kind, None);
+        // Killed without a word: gone once no interpreter is left in the terminal.
+        apply_hook(&mut s, &prisma("SessionStart", |_| {}), t0 + Duration::from_secs(200));
+        update_kind(&mut s, sample(None, 201, false));
+        assert_eq!(s.kind, Some(AgentKind::Prisma), "within the grace period");
+        update_kind(&mut s, sample(None, 210, false));
+        assert_eq!(s.kind, None);
     }
 }

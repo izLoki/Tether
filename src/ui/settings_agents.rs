@@ -74,6 +74,9 @@ pub fn show(ui: &mut Ui, s: &mut Settings, st: &mut AgentsState, gap: f32) {
     w::card(ui, Some("Agent signals"), |ui| hooks(ui, st));
 }
 
+/// Shown for agents that report their state themselves: there is nothing to install.
+const NATIVE_STATUS: &str = "Reports its state natively · nothing to install";
+
 fn status_text(status: &Status) -> (String, egui::Color32) {
     match status {
         Status::Installed => ("Installed".into(), theme::success()),
@@ -87,7 +90,7 @@ fn hooks(ui: &mut Ui, st: &mut AgentsState) {
     ui.label(
         RichText::new(
             "Claude hooks report turn states. Codex notify reports completed turns; terminal activity and process monitoring track ongoing work. \
-             These signals only act inside Tether terminals and never block the agent.",
+             Prisma Code reports its state by itself. These signals only act inside Tether terminals and never block the agent.",
         )
         .size(11.5)
         .color(theme::text_dim()),
@@ -115,6 +118,16 @@ fn hooks(ui: &mut Ui, st: &mut AgentsState) {
                         request = Some((target, true));
                     }
                 });
+            });
+        });
+    }
+    for kind in crate::agents::AgentKind::ALL.into_iter().filter(|k| k.reports_natively()) {
+        w::separator(ui);
+        ui.horizontal(|ui| {
+            ui.set_min_height(40.0);
+            ui.vertical(|ui| {
+                ui.label(RichText::new(kind.name()).size(13.5).color(theme::text()));
+                ui.label(RichText::new(NATIVE_STATUS).size(11.5).color(theme::success()));
             });
         });
     }

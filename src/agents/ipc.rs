@@ -1,6 +1,9 @@
 //! The local endpoint `tether hook` reports to: a named pipe on Windows, a unix socket
 //! elsewhere. Every local terminal gets its path as `TETHER_IPC`. Messages are queued in
 //! an inbox the UI drains once per frame; each one wakes the UI.
+//!
+//! Agents that report natively (Prisma Code) write the same lines to it themselves; the
+//! contract they implement is `docs/agents.md`. Keep that file in step with this one.
 
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -262,5 +265,86 @@ mod tests {
             got = inbox.drain();
         }
         assert_eq!(got, vec![msg]);
+        native_reports_reach_the_inbox(ep, &inbox);
+    }
+
+    fn wait_for(inbox: &Inbox, count: usize) -> Vec<IpcMessage> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut got = Vec::new();
+        while got.len() < count && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            got.extend(inbox.drain());
+        }
+        got
+    }
+
+    /// Connects the way a socket client does (Node's `net.connect` opens the pipe for
+    /// reading and writing), writes `bytes` and closes.
+    fn duplex_send(endpoint: &str, bytes: &[u8]) {
+        use std::io::Write;
+        #[cfg(windows)]
+        let mut stream = loop {
+            match std::fs::OpenOptions::new().read(true).write(true).open(endpoint) {
+                Ok(pipe) => break pipe,
+                // All instances busy for a moment (231 = ERROR_PIPE_BUSY): retry, as libuv does.
+                Err(e) if e.raw_os_error() == Some(231) => std::thread::sleep(Duration::from_millis(5)),
+                Err(e) => panic!("connect: {e}"),
+            }
+        };
+        #[cfg(unix)]
+        let mut stream = std::os::unix::net::UnixStream::connect(endpoint).expect("connect");
+        stream.write_all(bytes).expect("write");
+    }
+
+    /// The contract of `docs/agents.md`, as a native agent (Prisma Code) uses it: one
+    /// short connection per event, or a few lines in one; every line ends with a
+    /// line feed. (Called from the test above: the server starts once per process.)
+    fn native_reports_reach_the_inbox(ep: &str, inbox: &Inbox) {
+        let line = |event: &str, extra: &str| format!(r#"{{"v":1,"session":"cafe02","agent":"prisma","event":"{event}","agent_session":"pf-7c1e"{extra}}}"#);
+        let prompt = line("UserPromptSubmit", r#","message":"restart lobby-2","cwd":"D:/work/network""#);
+        duplex_send(ep, format!("{prompt}\n").as_bytes());
+        let got = wait_for(inbox, 1);
+        assert_eq!(got.len(), 1, "one line, then close");
+        assert_eq!((got[0].agent.as_str(), got[0].event.as_str(), got[0].agent_session.as_deref()), ("prisma", "UserPromptSubmit", Some("pf-7c1e")));
+        assert_eq!((got[0].message.as_deref(), got[0].cwd.as_deref()), (Some("restart lobby-2"), Some("D:/work/network")));
+
+        // Several events in one short connection arrive in order; unknown fields and
+        // event names pass (the tracker ignores events it does not know).
+        let batch = [
+            line("PreToolUse", r#","tool":"server_restart""#),
+            line("Notification", r#","notification_type":"confirm","message":"Restart production?","future_field":1"#),
+            line("PlanUpdated", ""),
+            line("Working", r#","message":"2 sub-sessions running""#),
+        ];
+        duplex_send(ep, format!("{}\n", batch.join("\n")).as_bytes());
+        let got = wait_for(inbox, 4);
+        let events: Vec<&str> = got.iter().map(|m| m.event.as_str()).collect();
+        assert_eq!(events, ["PreToolUse", "Notification", "PlanUpdated", "Working"]);
+        assert_eq!(got[0].tool.as_deref(), Some("server_restart"));
+        assert_eq!(got[1].notification_type.as_deref(), Some("confirm"));
+
+        // A line for no terminal of ours, and one that is not version 1, are dropped.
+        let dropped = [r#"{"v":1,"session":"../x","agent":"prisma","event":"Stop"}"#, r#"{"v":9,"session":"cafe02","agent":"prisma","event":"Stop"}"#];
+        duplex_send(ep, format!("{}\n", dropped.join("\n")).as_bytes());
+        duplex_send(ep, format!("{}\n", line("Stop", "")).as_bytes());
+        let got = wait_for(inbox, 1);
+        assert_eq!(got.iter().map(|m| m.event.as_str()).collect::<Vec<_>>(), ["Stop"]);
+        node_client_reaches_the_inbox(ep, inbox);
+    }
+
+    /// The real thing when Node is installed: `net.connect(TETHER_IPC)`, one line, `end()`.
+    fn node_client_reaches_the_inbox(ep: &str, inbox: &Inbox) {
+        const CLIENT: &str = "const s = require('net').connect(process.env.TETHER_IPC, () => s.end(process.env.LINE + '\\n')); s.on('error', e => { console.error(e.message); process.exit(1); });";
+        let line = r#"{"v":1,"session":"cafe03","agent":"prisma","event":"Working","message":"code job building","agent_session":"pf-7c1e"}"#;
+        let run = std::process::Command::new("node").args(["-e", CLIENT]).env("TETHER_IPC", ep).env("LINE", line).output();
+        let Ok(out) = run else {
+            eprintln!("node is not installed: the Node client check was skipped");
+            return;
+        };
+        assert!(out.status.success(), "node client: {}", String::from_utf8_lossy(&out.stderr));
+        let got = wait_for(inbox, 1);
+        assert_eq!(got.len(), 1, "the Node client's line arrived");
+        assert_eq!((got[0].session.as_str(), got[0].event.as_str(), got[0].message.as_deref()), ("cafe03", "Working", Some("code job building")));
+        eprintln!("node client: accepted");
     }
 }

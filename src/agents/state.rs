@@ -16,6 +16,12 @@ pub const BURST_GAP: Duration = Duration::from_millis(1500);
 pub const INPUT_QUIET: Duration = Duration::from_millis(1000);
 /// Silence after activity-detected work that marks the turn finished.
 pub const QUIET_DONE: Duration = Duration::from_millis(3000);
+/// A `Working` heartbeat (background work after the turn ended) holds the session in
+/// `Working` this long. Senders repeat it every ~15 s; when it stops coming without a
+/// `Stop`, the heuristics take over again.
+pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(45);
+/// Subagents that outlive their turn are given up on after this long without any hook.
+pub const SUBAGENT_STALE: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AgentState {
@@ -66,10 +72,14 @@ pub enum HookKind {
     Notification {
         permission: bool,
     },
+    /// The agent asked the user something and waits for the answer (never a guess).
+    Question,
     Stop,
     SubagentStart,
     SubagentStop,
     ToolActivity,
+    /// `Working`: the turn is over but work of the conversation still runs.
+    Heartbeat,
     SessionEnd,
     /// Codex `agent-turn-complete`.
     TurnComplete,
@@ -82,12 +92,13 @@ impl HookKind {
         Some(match e.as_str() {
             "sessionstart" => HookKind::SessionStart,
             "userpromptsubmit" | "promptsubmit" => HookKind::PromptSubmit,
-            "notification" => HookKind::Notification { permission: is_permission(notification_type, message) },
+            "notification" => return notification_kind(notification_type, message),
             "permissionrequest" => HookKind::Notification { permission: true },
             "stop" => HookKind::Stop,
             "subagentstart" => HookKind::SubagentStart,
             "subagentstop" => HookKind::SubagentStop,
-            "posttooluse" | "posttoolusefailure" => HookKind::ToolActivity,
+            "pretooluse" | "posttooluse" | "posttoolusefailure" => HookKind::ToolActivity,
+            "working" => HookKind::Heartbeat,
             "sessionend" => HookKind::SessionEnd,
             "agentturncomplete" | "turncomplete" => HookKind::TurnComplete,
             _ => return None,
@@ -95,10 +106,26 @@ impl HookKind {
     }
 }
 
-fn is_permission(notification_type: Option<&str>, message: Option<&str>) -> bool {
-    if let Some(t) = notification_type {
-        return t.contains("permission");
+/// What a `Notification` asks for, from its `notification_type`: a permission, an approval
+/// or a yes/no confirmation (`permission_prompt`, `approval`, `confirm`), a question
+/// (`question`, Claude's `elicitation_dialog`), or the agent idling at its prompt
+/// (`idle_prompt`). Other types (`auth_success`, future ones) are not a wait: ignored.
+/// Without a type the text decides.
+fn notification_kind(notification_type: Option<&str>, message: Option<&str>) -> Option<HookKind> {
+    let Some(t) = notification_type else { return Some(HookKind::Notification { permission: is_permission(message) }) };
+    let t = t.to_ascii_lowercase();
+    if ["permission", "approval", "confirm"].iter().any(|w| t.contains(w)) {
+        Some(HookKind::Notification { permission: true })
+    } else if matches!(t.as_str(), "question" | "elicitation_dialog") {
+        Some(HookKind::Question)
+    } else if t.contains("idle") {
+        Some(HookKind::Notification { permission: false })
+    } else {
+        None
     }
+}
+
+fn is_permission(message: Option<&str>) -> bool {
     message.is_some_and(|m| {
         let m = m.to_ascii_lowercase();
         m.contains("permission") || m.contains("approve") || m.contains("allow ")
@@ -160,6 +187,21 @@ pub struct Tracker {
     subprocs_busy: bool,
     /// Count of subagents currently active from `SubagentStart`..`SubagentStop`.
     active_subagents: u32,
+    /// The agent reports its own state ([`AgentKind::reports_natively`]): while its
+    /// reports are fresh, the process tree and the window title are not consulted.
+    native: bool,
+    /// A native agent's heartbeats stopped without a `Stop`: heuristics are back.
+    stale: bool,
+    /// A prompt was submitted and its `Stop` has not come yet.
+    turn_open: bool,
+    /// The last `Working` heartbeat.
+    heartbeat: Option<Instant>,
+    /// The last hook event of any kind.
+    last_hook: Option<Instant>,
+    /// The current waiting state is a question / permission the agent's hooks reported.
+    asked: bool,
+    /// The current `Working` began when the user answered such a question.
+    resumed: bool,
 }
 
 impl Tracker {
@@ -179,12 +221,48 @@ impl Tracker {
             by_subprocs: false,
             subprocs_busy: false,
             active_subagents: 0,
+            native: false,
+            stale: false,
+            turn_open: false,
+            heartbeat: None,
+            last_hook: None,
+            asked: false,
+            resumed: false,
         }
+    }
+
+    /// Marks the session's agent as one that reports its own state.
+    pub fn set_native(&mut self, native: bool) {
+        self.native = native;
+    }
+
+    /// A question or permission reported by hooks is still unanswered.
+    fn ask_pending(&self) -> bool {
+        self.asked && matches!(self.state, AgentState::NeedsInput | AgentState::NeedsPermission)
+    }
+
+    /// Work goes on behind the current state: an open turn, subagents, or background
+    /// work the agent keeps reporting.
+    fn work_behind(&self, now: Instant) -> bool {
+        self.turn_open || self.active_subagents > 0 || self.heartbeat.is_some_and(|h| now.saturating_duration_since(h) < HEARTBEAT_TIMEOUT)
+    }
+
+    /// A `Working` heartbeat: the turn itself is over, background work goes on.
+    fn beat(&mut self, now: Instant) {
+        self.heartbeat = Some(now);
+        self.turn_open = false;
+    }
+
+    /// `Working` that ends by itself: once nothing runs and the terminal is quiet, it is done.
+    fn soften(&mut self) {
+        self.by_subprocs = true;
     }
 
     fn set(&mut self, to: AgentState, now: Instant) -> Option<Transition> {
         self.by_activity = false;
         self.by_subprocs = false;
+        self.asked = false;
+        self.resumed = false;
         if self.state == to {
             return None;
         }
@@ -197,8 +275,18 @@ impl Tracker {
         match event {
             Event::Input => {
                 self.last_input = Some(now);
-                // Typing answers whatever was asked: the attention is dealt with.
-                if self.state.needs_attention() { self.set(AgentState::Idle, now) } else { None }
+                // Typing answers whatever was asked: the attention is dealt with. When the
+                // question came in the middle of work, the work goes on (a long tool run
+                // after its permission is not "idle").
+                if self.ask_pending() && self.work_behind(now) {
+                    let t = self.set(AgentState::Working, now);
+                    self.resumed = true;
+                    t
+                } else if self.state.needs_attention() {
+                    self.set(AgentState::Idle, now)
+                } else {
+                    None
+                }
             }
             Event::Bell => match self.state {
                 // Child scripts and shells often ring `\x07` while Claude is working; never
@@ -211,7 +299,7 @@ impl Tracker {
             },
             Event::Notify(text) => {
                 let lower = text.to_ascii_lowercase();
-                let to = if is_permission(None, Some(&text)) {
+                let to = if is_permission(Some(&text)) {
                     AgentState::NeedsPermission
                 } else if ["complete", "finished", "done"].iter().any(|w| lower.contains(w)) {
                     AgentState::Done
@@ -236,6 +324,17 @@ impl Tracker {
                     HookKind::TurnComplete => {}
                     _ => self.lifecycle_hooks = true,
                 }
+                self.last_hook = Some(now);
+                self.stale = false;
+                // Reports about background work never hide a question still on screen.
+                if self.ask_pending() && matches!(kind, HookKind::Heartbeat | HookKind::SubagentStart | HookKind::SubagentStop) {
+                    match kind {
+                        HookKind::Heartbeat => self.beat(now),
+                        HookKind::SubagentStart => self.active_subagents = self.active_subagents.saturating_add(1),
+                        _ => self.active_subagents = self.active_subagents.saturating_sub(1),
+                    }
+                    return None;
+                }
                 if let Some(m) = message.filter(|m| !m.trim().is_empty()) {
                     self.message = Some(m);
                     self.message_from_terminal = false;
@@ -243,40 +342,101 @@ impl Tracker {
                 match kind {
                     HookKind::SessionStart | HookKind::SessionEnd => {
                         self.active_subagents = 0;
+                        self.turn_open = false;
+                        self.heartbeat = None;
                         self.set(AgentState::Idle, now)
                     }
-                    HookKind::PromptSubmit | HookKind::ToolActivity => self.set(AgentState::Working, now),
+                    HookKind::PromptSubmit => {
+                        if self.turn_open {
+                            // The last turn never stopped (interrupted): its subagents went with it.
+                            self.active_subagents = 0;
+                        }
+                        self.turn_open = true;
+                        self.heartbeat = None;
+                        self.set(AgentState::Working, now)
+                    }
+                    HookKind::ToolActivity => {
+                        // Any report of work keeps a running heartbeat fresh.
+                        if self.heartbeat.is_some() {
+                            self.heartbeat = Some(now);
+                        }
+                        self.set(AgentState::Working, now)
+                    }
+                    HookKind::Heartbeat => {
+                        self.beat(now);
+                        self.set(AgentState::Working, now)
+                    }
                     HookKind::SubagentStart => {
                         self.active_subagents = self.active_subagents.saturating_add(1);
                         self.set(AgentState::Working, now)
                     }
-                    HookKind::Notification { permission: true } => self.set(AgentState::NeedsPermission, now),
+                    HookKind::Notification { permission: true } => {
+                        let t = self.set(AgentState::NeedsPermission, now);
+                        self.asked = true;
+                        t
+                    }
+                    HookKind::Question => {
+                        let t = self.set(AgentState::NeedsInput, now);
+                        self.asked = true;
+                        t
+                    }
                     HookKind::Notification { permission: false } => {
                         // Do not mark as NeedsInput if subagents, child scripts, or the spinner are still active.
                         if self.subprocs_busy || self.active_subagents > 0 || self.prev_title_busy == Some(true) {
                             return None;
                         }
+                        // The agent itself says it sits at its prompt: no turn is open.
+                        self.turn_open = false;
                         self.set(AgentState::NeedsInput, now)
                     }
                     HookKind::Stop | HookKind::TurnComplete => {
+                        self.turn_open = false;
+                        self.heartbeat = None;
+                        if self.native {
+                            // It stops only when nothing of the conversation runs any more.
+                            self.active_subagents = 0;
+                            return self.set(AgentState::Done, now);
+                        }
+                        if kind == HookKind::Stop && self.active_subagents > 0 {
+                            // Background subagents outlive the turn: their work is still work.
+                            return self.set(AgentState::Working, now);
+                        }
                         self.active_subagents = 0;
                         if self.subprocs_busy {
                             let t = self.set(AgentState::Working, now);
-                            self.by_subprocs = true;
+                            self.soften();
                             return t;
                         }
                         self.set(AgentState::Done, now)
                     }
                     HookKind::SubagentStop => {
                         self.active_subagents = self.active_subagents.saturating_sub(1);
-                        // If a subagent finished while the session was mistakenly marked Done or NeedsInput,
-                        // parent Claude is now continuing its turn.
-                        if matches!(self.state, AgentState::Done | AgentState::NeedsInput) { self.set(AgentState::Working, now) } else { None }
+                        if self.native {
+                            return None;
+                        }
+                        match self.state {
+                            // The last subagent that outlived its turn: done, unless the
+                            // parent picks its result up (then its own `Stop` follows).
+                            AgentState::Working if !self.turn_open && self.active_subagents == 0 => {
+                                self.soften();
+                                None
+                            }
+                            // A subagent finished while the session was marked Done or
+                            // NeedsInput: the parent usually continues with its result.
+                            AgentState::Done | AgentState::NeedsInput => {
+                                let t = self.set(AgentState::Working, now);
+                                self.soften();
+                                t
+                            }
+                            _ => None,
+                        }
                     }
                 }
             }
             Event::Exited(code) => {
                 self.active_subagents = 0;
+                self.turn_open = false;
+                self.heartbeat = None;
                 match code {
                     Some(0) => self.set(AgentState::Done, now),
                     _ => self.set(AgentState::Error, now),
@@ -293,6 +453,8 @@ impl Tracker {
 
     /// Applies the heuristics to what the terminal shows now.
     pub fn observe(&mut self, obs: Observation, now: Instant) -> Option<Transition> {
+        self.expire_holds(now);
+        let obs = if self.native && self.lifecycle_hooks && !self.stale { Observation { title_busy: None, subprocs_busy: false, ..obs } } else { obs };
         self.subprocs_busy = obs.subprocs_busy;
         if let Some(t) = obs.last_output
             && self.prev_output != Some(t)
@@ -306,7 +468,7 @@ impl Tracker {
         // keep the activity clock warm and keep the session in `Working` (unless awaiting permission).
         if obs.subprocs_busy {
             self.prev_output = Some(now);
-            if self.state != AgentState::Working && self.state != AgentState::NeedsPermission {
+            if self.state != AgentState::Working && self.state != AgentState::NeedsPermission && !self.ask_pending() {
                 let t = self.set(AgentState::Working, now);
                 self.by_subprocs = true;
                 return t;
@@ -316,7 +478,7 @@ impl Tracker {
         match obs.title_busy {
             // Whenever the braille spinner is spinning in the title, the agent is working
             // (even if it was previously marked Done or NeedsInput).
-            Some(true) if self.state != AgentState::Working && self.state != AgentState::NeedsPermission => {
+            Some(true) if self.state != AgentState::Working && self.state != AgentState::NeedsPermission && !self.ask_pending() => {
                 return self.set(AgentState::Working, now);
             }
             // Only let `✳` (title_busy == Some(false)) mark Done when hooks are NOT active
@@ -341,6 +503,18 @@ impl Tracker {
         {
             return self.set(AgentState::Done, now);
         }
+        // Work resumed by an answer, but the agent's title has shown its idle mark since:
+        // the turn was cancelled instead (no `Stop` comes after an interrupt).
+        if self.state == AgentState::Working
+            && self.resumed
+            && obs.title_busy == Some(false)
+            && !obs.subprocs_busy
+            && self.active_subagents == 0
+            && now.saturating_duration_since(self.since) >= QUIET_DONE
+        {
+            self.turn_open = false;
+            return self.set(AgentState::Idle, now);
+        }
         // The title speaks for programs that set one; hooks speak for hooked sessions.
         if self.lifecycle_hooks || obs.title_busy == Some(true) {
             return None;
@@ -361,6 +535,36 @@ impl Tracker {
         }
     }
 
+    /// Holds that keep a finished turn in `Working` do not last forever: when the reports
+    /// behind them stop coming, the session falls back to the heuristics (and ends once
+    /// nothing runs and the terminal is quiet).
+    fn expire_holds(&mut self, now: Instant) {
+        if self.state != AgentState::Working || self.turn_open {
+            return;
+        }
+        if self.heartbeat.is_some_and(|h| now.saturating_duration_since(h) >= HEARTBEAT_TIMEOUT) {
+            self.heartbeat = None;
+            self.stale = true;
+            self.soften();
+        }
+        if self.active_subagents > 0 && self.last_hook.is_some_and(|h| now.saturating_duration_since(h) >= SUBAGENT_STALE) {
+            self.active_subagents = 0;
+            self.soften();
+        }
+    }
+
+    /// When a hold may expire or a resumed turn may turn out cancelled.
+    fn hold_recheck(&self, now: Instant) -> Option<Duration> {
+        if self.state != AgentState::Working {
+            return None;
+        }
+        let left = |from: Instant, limit: Duration| limit.saturating_sub(now.saturating_duration_since(from));
+        let heartbeat = self.heartbeat.filter(|_| !self.turn_open).map(|h| left(h, HEARTBEAT_TIMEOUT));
+        let subagents = self.last_hook.filter(|_| !self.turn_open && self.active_subagents > 0).map(|h| left(h, SUBAGENT_STALE));
+        let resumed = Some(left(self.since, QUIET_DONE)).filter(|d| self.resumed && !d.is_zero());
+        [heartbeat, subagents, resumed].into_iter().flatten().min()
+    }
+
     fn quiet_for(&self, now: Instant) -> Duration {
         self.prev_output.map_or(Duration::MAX, |t| now.saturating_duration_since(t))
     }
@@ -374,6 +578,12 @@ impl Tracker {
     /// How soon `observe` should run again even if nothing is printed (a silence can
     /// end a turn). `None` when only new output or events can change anything.
     pub fn recheck_in(&self, now: Instant) -> Option<Duration> {
+        let floor = Duration::from_millis(100);
+        let hold = self.hold_recheck(now).map(|d| d.max(floor));
+        [hold, self.heuristic_recheck(now)].into_iter().flatten().min()
+    }
+
+    fn heuristic_recheck(&self, now: Instant) -> Option<Duration> {
         if self.lifecycle_hooks && !self.by_subprocs {
             return None;
         }
@@ -528,9 +738,10 @@ mod tests {
         let perm = hook(HookKind::Notification { permission: true }, Some("Claude needs your permission to use Bash"));
         assert_eq!(t.apply(perm, t0 + ms(9000)), Some((AgentState::Working, AgentState::NeedsPermission)));
         assert_eq!(t.since, t0 + ms(9000));
-        assert_eq!(t.apply(Event::Input, t0 + ms(9500)), Some((AgentState::NeedsPermission, AgentState::Idle)));
+        // The permission is answered in the middle of the turn: the turn goes on.
+        assert_eq!(t.apply(Event::Input, t0 + ms(9500)), Some((AgentState::NeedsPermission, AgentState::Working)));
         assert_eq!(t.apply(hook(HookKind::SubagentStop, None), t0 + ms(9600)), None);
-        assert_eq!(t.apply(hook(HookKind::Stop, None), t0 + ms(9700)), Some((AgentState::Idle, AgentState::Done)));
+        assert_eq!(t.apply(hook(HookKind::Stop, None), t0 + ms(9700)), Some((AgentState::Working, AgentState::Done)));
         assert_eq!(t.apply(hook(HookKind::SessionEnd, None), t0 + ms(9800)), Some((AgentState::Done, AgentState::Idle)));
         assert!(!t.hooked);
     }
@@ -555,7 +766,18 @@ mod tests {
         assert_eq!(HookKind::parse("Notification", Some("idle_prompt"), Some("permission")), Some(HookKind::Notification { permission: false }));
         assert_eq!(HookKind::parse("Notification", None, Some("Claude needs your permission")), Some(HookKind::Notification { permission: true }));
         assert_eq!(HookKind::parse("agent-turn-complete", None, None), Some(HookKind::TurnComplete));
-        assert_eq!(HookKind::parse("PreToolUse", None, None), None);
+        assert_eq!(HookKind::parse("PreToolUse", None, None), Some(HookKind::ToolActivity));
+        assert_eq!(HookKind::parse("PostToolUse", None, None), Some(HookKind::ToolActivity));
+        assert_eq!(HookKind::parse("Working", None, None), Some(HookKind::Heartbeat));
+        for t in ["permission_prompt", "approval", "confirm"] {
+            assert_eq!(HookKind::parse("Notification", Some(t), None), Some(HookKind::Notification { permission: true }), "{t}");
+        }
+        assert_eq!(HookKind::parse("Notification", Some("question"), None), Some(HookKind::Question));
+        assert_eq!(HookKind::parse("Notification", Some("elicitation_dialog"), None), Some(HookKind::Question));
+        // Not a wait (and types added later): ignored instead of guessed.
+        assert_eq!(HookKind::parse("Notification", Some("auth_success"), Some("permission")), None);
+        assert_eq!(HookKind::parse("Notification", Some("something_new"), None), None);
+        assert_eq!(HookKind::parse("SomethingNew", None, None), None);
     }
 
     #[test]
@@ -575,5 +797,236 @@ mod tests {
         assert_eq!(v[0], AgentState::NeedsPermission);
         assert_eq!(v[4], AgentState::Idle);
         assert!(AgentState::Done.needs_attention() && !AgentState::Working.needs_attention());
+    }
+
+    fn hook(kind: HookKind, message: Option<&str>) -> Event {
+        Event::Hook { kind, message: message.map(String::from) }
+    }
+
+    fn native(t0: Instant) -> Tracker {
+        let mut t = Tracker::new(t0);
+        t.set_native(true);
+        t
+    }
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    /// What the terminal of a busy machine shows: child processes, a spinner title, output.
+    fn noisy(now: Instant) -> Observation {
+        Observation { title_busy: Some(true), last_output: Some(now), subprocs_busy: true }
+    }
+
+    fn still(t0: Instant) -> Observation {
+        Observation { title_busy: None, last_output: Some(t0), subprocs_busy: false }
+    }
+
+    #[test]
+    fn native_agent_turn_from_start_to_done() {
+        let t0 = Instant::now();
+        let mut t = native(t0);
+        assert_eq!(t.apply(hook(HookKind::SessionStart, None), t0), None);
+        assert_eq!((t.state, t.hooked), (AgentState::Idle, true));
+        // Its own reports decide: a busy process tree or title does not start work.
+        assert_eq!(t.observe(noisy(t0 + secs(1)), t0 + secs(1)), None);
+        assert_eq!(t.apply(hook(HookKind::PromptSubmit, Some("deploy the lobby")), t0 + secs(2)), Some((AgentState::Idle, AgentState::Working)));
+        assert_eq!(t.message.as_deref(), Some("deploy the lobby"));
+        assert_eq!(t.apply(hook(HookKind::ToolActivity, None), t0 + secs(3)), None);
+        // A long silent turn stays working: no timeout applies while the turn is open.
+        assert_eq!(t.observe(still(t0), t0 + secs(1200)), None);
+        assert_eq!(t.recheck_in(t0 + secs(1200)), None);
+        assert_eq!(t.apply(hook(HookKind::SubagentStop, Some("sub-session finished")), t0 + secs(1201)), None);
+        assert_eq!(t.state, AgentState::Working);
+        // Stop means nothing runs any more, whatever the process tree looks like.
+        assert_eq!(t.observe(noisy(t0 + secs(1202)), t0 + secs(1202)), None);
+        assert_eq!(t.apply(hook(HookKind::Stop, Some("Deployed.")), t0 + secs(1203)), Some((AgentState::Working, AgentState::Done)));
+        assert_eq!(t.observe(noisy(t0 + secs(1204)), t0 + secs(1204)), None);
+        assert_eq!(t.state, AgentState::Done);
+        assert_eq!(t.apply(hook(HookKind::SubagentStop, None), t0 + secs(1205)), None, "ignored for state");
+        assert_eq!(t.acknowledge(t0 + secs(1206)), Some((AgentState::Done, AgentState::Idle)));
+        assert_eq!(t.apply(hook(HookKind::SessionEnd, None), t0 + secs(1207)), None);
+        assert!(!t.hooked);
+    }
+
+    #[test]
+    fn native_agent_waits_for_the_user_in_every_asking_state() {
+        let t0 = Instant::now();
+        for (kind, state) in [
+            (HookKind::parse("Notification", Some("permission_prompt"), None).unwrap(), AgentState::NeedsPermission),
+            (HookKind::parse("Notification", Some("approval"), None).unwrap(), AgentState::NeedsPermission),
+            (HookKind::parse("Notification", Some("confirm"), None).unwrap(), AgentState::NeedsPermission),
+            (HookKind::parse("Notification", Some("question"), None).unwrap(), AgentState::NeedsInput),
+        ] {
+            let mut t = native(t0);
+            t.apply(hook(HookKind::PromptSubmit, None), t0);
+            assert_eq!(t.apply(hook(kind, Some("Restart production?")), t0 + secs(1)), Some((AgentState::Working, state)));
+            assert!(state.needs_attention());
+            assert_eq!(t.message.as_deref(), Some("Restart production?"));
+            // Background reports and a busy terminal do not hide the question...
+            assert_eq!(t.apply(hook(HookKind::Heartbeat, Some("2 sub-sessions running")), t0 + secs(2)), None);
+            assert_eq!(t.apply(hook(HookKind::SubagentStop, None), t0 + secs(3)), None);
+            assert_eq!(t.observe(noisy(t0 + secs(4)), t0 + secs(4)), None);
+            assert_eq!((t.state, t.message.as_deref()), (state, Some("Restart production?")));
+            // ...the answer does, and the turn goes on.
+            assert_eq!(t.apply(Event::Input, t0 + secs(5)), Some((state, AgentState::Working)));
+            assert_eq!(t.apply(hook(HookKind::Stop, None), t0 + secs(6)), Some((AgentState::Working, AgentState::Done)));
+        }
+        // Answered elsewhere (no key typed here): the next turn event ends the wait.
+        let mut t = native(t0);
+        t.apply(hook(HookKind::PromptSubmit, None), t0);
+        t.apply(hook(HookKind::Notification { permission: true }, Some("Approve the proposal")), t0);
+        assert_eq!(t.apply(hook(HookKind::ToolActivity, None), t0 + secs(1)), Some((AgentState::NeedsPermission, AgentState::Working)));
+        // A question with no work behind it: answering leaves the agent idle.
+        let mut t = native(t0);
+        t.apply(hook(HookKind::Question, Some("Which server?")), t0);
+        assert_eq!(t.apply(Event::Input, t0 + secs(1)), Some((AgentState::NeedsInput, AgentState::Idle)));
+    }
+
+    #[test]
+    fn heartbeats_keep_background_work_working_until_stop() {
+        let t0 = Instant::now();
+        let mut t = native(t0);
+        t.apply(hook(HookKind::PromptSubmit, None), t0);
+        // The reply is out, sub-sessions and a code job still run: heartbeats, no Stop.
+        for i in 0..20 {
+            let now = t0 + secs(10 + i * 15);
+            assert_eq!(t.apply(hook(HookKind::Heartbeat, Some("2 sub-sessions running")), now), None);
+            assert_eq!(t.observe(still(t0), now + secs(14)), None);
+            assert_eq!(t.state, AgentState::Working);
+            assert!(t.recheck_in(now + secs(14)).is_some_and(|d| d <= HEARTBEAT_TIMEOUT), "the timeout is scheduled");
+        }
+        assert_eq!(t.message.as_deref(), Some("2 sub-sessions running"));
+        assert_eq!(t.apply(hook(HookKind::Stop, Some("All done.")), t0 + secs(400)), Some((AgentState::Working, AgentState::Done)));
+        assert_eq!(t.observe(still(t0), t0 + secs(500)), None, "no stale heartbeat left behind");
+        // New background work after a finished turn counts again.
+        assert_eq!(t.apply(hook(HookKind::Heartbeat, Some("code job building")), t0 + secs(600)), Some((AgentState::Done, AgentState::Working)));
+    }
+
+    #[test]
+    fn lost_heartbeats_fall_back_to_the_heuristics() {
+        let t0 = Instant::now();
+        let mut t = native(t0);
+        t.apply(hook(HookKind::Stop, None), t0);
+        t.apply(hook(HookKind::Heartbeat, Some("code job building")), t0 + secs(1));
+        assert_eq!(t.state, AgentState::Working);
+        assert_eq!(t.observe(still(t0), t0 + secs(45)), None, "44 s without a heartbeat is still fresh");
+        // Nothing for 45 s: a quiet terminal with no child processes is done...
+        assert_eq!(t.observe(still(t0), t0 + secs(46)), Some((AgentState::Working, AgentState::Done)));
+
+        // ...while one that still runs something stays working until that ends.
+        let mut t = native(t0);
+        t.apply(hook(HookKind::Heartbeat, None), t0);
+        let busy = |now| Observation { title_busy: None, last_output: Some(now), subprocs_busy: true };
+        assert_eq!(t.observe(busy(t0 + secs(50)), t0 + secs(50)), None);
+        assert_eq!(t.state, AgentState::Working);
+        assert!(t.recheck_in(t0 + secs(50)).is_none(), "nothing to wait for while children run");
+        let idle = Observation { title_busy: None, last_output: Some(t0 + secs(50)), subprocs_busy: false };
+        assert_eq!(t.observe(idle, t0 + secs(51)), None);
+        assert_eq!(t.observe(idle, t0 + secs(54)), Some((AgentState::Working, AgentState::Done)));
+
+        // A heartbeat that comes back makes the reports authoritative again.
+        let mut t = native(t0);
+        t.apply(hook(HookKind::Heartbeat, None), t0);
+        assert_eq!(t.observe(busy(t0 + secs(50)), t0 + secs(50)), None);
+        t.apply(hook(HookKind::Heartbeat, None), t0 + secs(60));
+        assert_eq!(t.observe(still(t0), t0 + secs(70)), None);
+        assert_eq!(t.state, AgentState::Working);
+    }
+
+    #[test]
+    fn claude_background_subagents_outlive_the_turn() {
+        let t0 = Instant::now();
+        let idle_title = |at| Observation { title_busy: Some(false), last_output: Some(at), subprocs_busy: false };
+        let mut t = Tracker::new(t0);
+        t.apply(hook(HookKind::PromptSubmit, None), t0);
+        t.apply(hook(HookKind::SubagentStart, None), t0 + secs(1));
+        t.apply(hook(HookKind::SubagentStart, None), t0 + secs(1));
+        // The main turn ends while both still run: not done yet.
+        assert_eq!(t.apply(hook(HookKind::Stop, None), t0 + secs(5)), None);
+        assert_eq!(t.observe(idle_title(t0 + secs(5)), t0 + secs(120)), None);
+        assert_eq!(t.apply(hook(HookKind::SubagentStop, None), t0 + secs(130)), None);
+        assert_eq!(t.observe(idle_title(t0 + secs(5)), t0 + secs(200)), None);
+        assert_eq!(t.state, AgentState::Working, "one is still running");
+        // The last one ends; the parent stays quiet: done.
+        assert_eq!(t.apply(hook(HookKind::SubagentStop, None), t0 + secs(210)), None);
+        assert_eq!(t.observe(idle_title(t0 + secs(209)), t0 + secs(211)), None, "the parent may pick the result up");
+        assert_eq!(t.observe(idle_title(t0 + secs(209)), t0 + secs(214)), Some((AgentState::Working, AgentState::Done)));
+
+        // Same, but the parent continues with the result: its own Stop ends the work.
+        let mut t = Tracker::new(t0);
+        t.apply(hook(HookKind::PromptSubmit, None), t0);
+        t.apply(hook(HookKind::SubagentStart, None), t0 + secs(1));
+        t.apply(hook(HookKind::Stop, None), t0 + secs(5));
+        t.apply(hook(HookKind::SubagentStop, None), t0 + secs(60));
+        let spinning = Observation { title_busy: Some(true), last_output: Some(t0 + secs(60)), subprocs_busy: false };
+        assert_eq!(t.observe(spinning, t0 + secs(90)), None);
+        assert_eq!(t.state, AgentState::Working);
+        assert_eq!(t.apply(hook(HookKind::Stop, None), t0 + secs(95)), Some((AgentState::Working, AgentState::Done)));
+    }
+
+    #[test]
+    fn claude_subagent_counts_do_not_get_stuck() {
+        let t0 = Instant::now();
+        // A subagent inside the turn: the turn's Stop is done.
+        let mut t = Tracker::new(t0);
+        t.apply(hook(HookKind::PromptSubmit, None), t0);
+        t.apply(hook(HookKind::SubagentStart, None), t0);
+        assert_eq!(t.apply(hook(HookKind::SubagentStop, None), t0 + secs(9)), None);
+        assert_eq!(t.apply(hook(HookKind::Stop, None), t0 + secs(10)), Some((AgentState::Working, AgentState::Done)));
+        // An interrupted turn never reports its subagent's end: the next turn starts clean.
+        let mut t = Tracker::new(t0);
+        t.apply(hook(HookKind::PromptSubmit, None), t0);
+        t.apply(hook(HookKind::SubagentStart, None), t0);
+        t.apply(hook(HookKind::PromptSubmit, None), t0 + secs(30));
+        assert_eq!(t.apply(hook(HookKind::Stop, None), t0 + secs(40)), Some((AgentState::Working, AgentState::Done)));
+        // A background subagent whose end is never reported is given up on.
+        let mut t = Tracker::new(t0);
+        t.apply(hook(HookKind::PromptSubmit, None), t0);
+        t.apply(hook(HookKind::SubagentStart, None), t0);
+        assert_eq!(t.apply(hook(HookKind::Stop, None), t0 + secs(10)), None);
+        let quiet = Observation { title_busy: Some(false), last_output: Some(t0), subprocs_busy: false };
+        assert_eq!(t.observe(quiet, t0 + secs(10) + SUBAGENT_STALE - secs(1)), None);
+        assert!(t.recheck_in(t0 + secs(10) + SUBAGENT_STALE - secs(1)).is_some());
+        assert_eq!(t.observe(quiet, t0 + secs(10) + SUBAGENT_STALE), Some((AgentState::Working, AgentState::Done)));
+    }
+
+    #[test]
+    fn answering_a_permission_keeps_a_long_tool_run_working() {
+        let t0 = Instant::now();
+        let mut t = Tracker::new(t0);
+        t.apply(hook(HookKind::PromptSubmit, None), t0);
+        t.apply(hook(HookKind::Notification { permission: true }, Some("Claude needs your permission to use Bash")), t0 + secs(1));
+        assert_eq!(t.apply(Event::Input, t0 + secs(2)), Some((AgentState::NeedsPermission, AgentState::Working)));
+        // The tool runs for minutes: the spinner title, or no title at all, is work.
+        let spinning = Observation { title_busy: Some(true), last_output: Some(t0 + secs(2)), subprocs_busy: false };
+        assert_eq!(t.observe(spinning, t0 + secs(300)), None);
+        assert_eq!(t.observe(still(t0), t0 + secs(600)), None);
+        assert_eq!(t.state, AgentState::Working);
+        assert_eq!(t.apply(hook(HookKind::Stop, None), t0 + secs(601)), Some((AgentState::Working, AgentState::Done)));
+
+        // Declined with Esc: no Stop comes, the title goes back to the idle mark.
+        let mut t = Tracker::new(t0);
+        t.apply(hook(HookKind::PromptSubmit, None), t0);
+        t.apply(hook(HookKind::Notification { permission: true }, None), t0 + secs(1));
+        t.apply(Event::Input, t0 + secs(2));
+        let idle_title = Observation { title_busy: Some(false), last_output: Some(t0 + secs(2)), subprocs_busy: false };
+        assert_eq!(t.observe(idle_title, t0 + secs(3)), None);
+        assert!(t.recheck_in(t0 + secs(3)).is_some());
+        assert_eq!(t.observe(idle_title, t0 + secs(6)), Some((AgentState::Working, AgentState::Idle)));
+        // Typing after a finished turn still just clears the badge.
+        t.apply(hook(HookKind::Stop, None), t0 + secs(7));
+        assert_eq!(t.apply(Event::Input, t0 + secs(8)), Some((AgentState::Done, AgentState::Idle)));
+    }
+
+    #[test]
+    fn a_question_is_not_overridden_by_a_busy_terminal() {
+        let t0 = Instant::now();
+        let mut t = Tracker::new(t0);
+        t.apply(hook(HookKind::PromptSubmit, None), t0);
+        assert_eq!(t.apply(hook(HookKind::Question, Some("Which branch?")), t0 + secs(1)), Some((AgentState::Working, AgentState::NeedsInput)));
+        assert_eq!(t.observe(noisy(t0 + secs(2)), t0 + secs(2)), None);
+        assert_eq!(t.apply(hook(HookKind::SubagentStop, None), t0 + secs(3)), None);
+        assert_eq!(t.state, AgentState::NeedsInput);
     }
 }

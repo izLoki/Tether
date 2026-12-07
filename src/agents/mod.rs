@@ -32,10 +32,12 @@ pub enum AgentKind {
     Goose,
     Amp,
     CursorAgent,
+    /// Prisma Code: reports its own state over the pipe, see `docs/agents.md`.
+    Prisma,
 }
 
 impl AgentKind {
-    pub const ALL: [AgentKind; 9] = [
+    pub const ALL: [AgentKind; 10] = [
         AgentKind::Claude,
         AgentKind::Codex,
         AgentKind::Gemini,
@@ -45,6 +47,7 @@ impl AgentKind {
         AgentKind::Goose,
         AgentKind::Amp,
         AgentKind::CursorAgent,
+        AgentKind::Prisma,
     ];
 
     pub fn name(self) -> &'static str {
@@ -58,6 +61,7 @@ impl AgentKind {
             AgentKind::Goose => "goose",
             AgentKind::Amp => "Amp",
             AgentKind::CursorAgent => "Cursor Agent",
+            AgentKind::Prisma => "Prisma Code",
         }
     }
 
@@ -67,6 +71,8 @@ impl AgentKind {
             AgentKind::Claude => "✳",
             AgentKind::Codex => "◎",
             AgentKind::Gemini => "✦",
+            // A lozenge, for the prism: one of the few shapes in the bundled fonts.
+            AgentKind::Prisma => "◊",
             _ => "◆",
         }
     }
@@ -78,6 +84,7 @@ impl AgentKind {
             AgentKind::Codex => 200.0,
             AgentKind::Gemini => 255.0,
             AgentKind::OpenCode => 140.0,
+            AgentKind::Prisma => 188.0,
             _ => 300.0,
         }
     }
@@ -94,7 +101,14 @@ impl AgentKind {
             AgentKind::Goose => "goose",
             AgentKind::Amp => "amp",
             AgentKind::CursorAgent => "cursor-agent",
+            AgentKind::Prisma => "prisma",
         }
+    }
+
+    /// The agent reports its state to the pipe by itself (no hooks to install), and
+    /// what it reports wins over the process tree and the window title.
+    pub fn reports_natively(self) -> bool {
+        self == AgentKind::Prisma
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
@@ -143,6 +157,9 @@ fn detect_script(arg: &str) -> Option<AgentKind> {
     if let Some((_, kind)) = PACKAGES.iter().find(|(p, _)| arg.contains(p)) {
         return Some(*kind);
     }
+    if is_prisma_code_script(arg) {
+        return Some(AgentKind::Prisma);
+    }
     let last = arg.rsplit('/').next().unwrap_or(arg);
     match exe_stem(last).as_str() {
         "claude" => Some(AgentKind::Claude),
@@ -152,6 +169,17 @@ fn detect_script(arg: &str) -> Option<AgentKind> {
         "aider" => Some(AgentKind::Aider),
         _ => None,
     }
+}
+
+/// Prisma Code's entry script (`arg` lowercased, forward slashes): the installed
+/// `~/.prisma/bin/prisma.mjs` or a development build in `packages/code/dist/`. Never the
+/// bare name: the unrelated Prisma ORM CLI is `prisma` too (`node_modules/prisma/...`).
+fn is_prisma_code_script(arg: &str) -> bool {
+    const SCRIPTS: [&str; 3] = [".prisma/bin/prisma.mjs", "packages/code/dist/index.js", "packages/code/dist/prisma.mjs"];
+    if arg.contains("node_modules/prisma/") {
+        return false;
+    }
+    SCRIPTS.iter().any(|s| arg.strip_suffix(s).is_some_and(|before| before.is_empty() || before.ends_with('/')))
 }
 
 /// `C:\x\Claude.EXE` -> `claude`.
@@ -203,6 +231,31 @@ mod tests {
         // A random node program, and an agent name in a later argument, are not agents.
         assert_eq!(AgentKind::detect("node.exe", &cmd(&["node", "server.js"])), None);
         assert_eq!(AgentKind::detect("vim", &cmd(&["vim", "claude.md"])), None);
+    }
+
+    #[test]
+    fn prisma_code_is_detected_by_its_script_path_only() {
+        let prisma = Some(AgentKind::Prisma);
+        let c = cmd(&["node.exe", r"C:\Users\me\.prisma\bin\prisma.mjs"]);
+        assert_eq!(AgentKind::detect("node.exe", &c), prisma);
+        let c = cmd(&["node", "--enable-source-maps", "/home/me/.prisma/bin/prisma.mjs", "--resume"]);
+        assert_eq!(AgentKind::detect("node", &c), prisma);
+        let c = cmd(&["node", "D:/Projects/PrismaMC/PrismaDoctor/packages/code/dist/index.js"]);
+        assert_eq!(AgentKind::detect("node", &c), prisma);
+        assert_eq!(AgentKind::detect("node", &cmd(&["node", "packages/code/dist/prisma.mjs"])), prisma);
+        // The Prisma ORM CLI shares the name: never an agent.
+        let orm = cmd(&["node", "/app/node_modules/prisma/build/index.js", "migrate", "dev"]);
+        assert_eq!(AgentKind::detect("node", &orm), None);
+        let orm = cmd(&["node.exe", r"C:\app\node_modules\.bin\prisma", "generate"]);
+        assert_eq!(AgentKind::detect("node.exe", &orm), None);
+        assert_eq!(AgentKind::detect("npx", &cmd(&["npx", "prisma", "db", "push"])), None);
+        assert_eq!(AgentKind::detect("prisma", &[]), None);
+        assert_eq!(AgentKind::detect("prisma.cmd", &cmd(&["prisma.cmd", "generate"])), None);
+        // A look-alike folder, and our path inside the ORM package, are not ours.
+        assert_eq!(AgentKind::detect("node", &cmd(&["node", "/x/my.prisma/bin/prisma.mjs"])), None);
+        assert_eq!(AgentKind::detect("node", &cmd(&["node", "/x/node_modules/prisma/packages/code/dist/index.js"])), None);
+        assert!(AgentKind::Prisma.reports_natively() && !AgentKind::Claude.reports_natively());
+        assert_eq!(AgentKind::from_id("prisma"), prisma);
     }
 
     #[test]

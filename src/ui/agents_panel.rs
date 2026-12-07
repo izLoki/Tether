@@ -304,6 +304,8 @@ fn hover_text(s: &SessionInfo) -> String {
     }
     t.push_str(match (s.kind, s.hooked) {
         (AgentKind::Codex, true) => "\n\nCompletion from Codex notify; activity from the terminal",
+        (k, true) if k.reports_natively() => "\n\nState reported by the agent itself",
+        (k, false) if k.reports_natively() => "\n\nState from terminal activity (this version does not report to Tether yet)",
         (_, true) => "\n\nState from hooks",
         _ => "\n\nState from terminal activity (configure agent signals in Settings)",
     });

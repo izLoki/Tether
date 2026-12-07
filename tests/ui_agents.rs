@@ -53,6 +53,29 @@ setTimeout(() => {{}}, 600000);
     path
 }
 
+/// Prisma Code as it really reports: `node <dir>/.prisma/bin/prisma.mjs` writing JSON
+/// lines to `TETHER_IPC` itself (`docs/agents.md`), no `tether hook` in between.
+/// `then` is the JS statement run after the prompt was reported.
+fn prisma_script(dir: &Path, name: &str, cwd: &str, prompt: &str, then: &str) -> PathBuf {
+    const TEMPLATE: &str = r#"import net from 'node:net';
+const send = (event, extra = {}) => new Promise(done => {
+  const line = JSON.stringify({ v: 1, session: process.env.TETHER_SESSION, agent: 'prisma', event, cwd: '__CWD__', agent_session: 'pf-demo', ...extra });
+  const s = net.connect(process.env.TETHER_IPC, () => s.end(line + '\n', done));
+  s.on('error', done);
+});
+process.stdout.write('Prisma Code\r\n> ');
+await send('SessionStart');
+await send('UserPromptSubmit', { message: '__PROMPT__' });
+__THEN__
+setInterval(() => {}, 600000);
+"#;
+    let bin = dir.join(name).join(".prisma").join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let path = bin.join("prisma.mjs");
+    std::fs::write(&path, TEMPLATE.replace("__CWD__", cwd).replace("__PROMPT__", prompt).replace("__THEN__", then)).unwrap();
+    path
+}
+
 fn type_line(h: &mut Harness<'_, TetherApp>, line: &str) {
     h.get_by_label("Terminal").click();
     h.run_steps(2);
@@ -113,12 +136,31 @@ fn agent_sessions() {
         "\u{2733} Claude Code",
     );
 
+    // Prisma Code, reporting natively: one waits for a yes / no, one has finished its
+    // turn but still runs sub-sessions (heartbeats keep it working).
+    let prisma_confirm = prisma_script(
+        work.path(),
+        "confirm",
+        "D:/work/network",
+        "restart lobby-2",
+        "setTimeout(() => send('Notification', { notification_type: 'confirm', message: 'Restart production server lobby-2?' }), 2500);",
+    );
+    let prisma_background = prisma_script(
+        work.path(),
+        "background",
+        "D:/work/survival",
+        "rebalance the shop prices",
+        "const beat = () => send('Working', { message: '2 sub-sessions running' }); setTimeout(beat, 1500); setInterval(beat, 15000);",
+    );
+
     let mut h = Harness::builder().with_size(egui::vec2(1360.0, 820.0)).with_max_steps(100_000).wgpu().build_eframe(|cc| TetherApp::new(cc).expect("app init"));
     h.run_steps(10);
-    for js in [&perm, &done, &busy, &fresh] {
+    let claude = [&perm, &done, &busy, &fresh].map(|js| (&fake, js));
+    let prisma = [&prisma_confirm, &prisma_background].map(|js| (&node, js));
+    for (program, js) in claude.into_iter().chain(prisma) {
         h.key_press_modifiers(Modifiers::CTRL | Modifiers::SHIFT, Key::T);
         run_for(&mut h, 1.5);
-        type_line(&mut h, &format!("\"{}\" \"{}\"", fake.display(), js.display()));
+        type_line(&mut h, &format!("\"{}\" \"{}\"", program.display(), js.display()));
         run_for(&mut h, 0.5);
     }
     // A plain shell: no agent identity, usage only on hover.
@@ -128,6 +170,7 @@ fn agent_sessions() {
     run_for(&mut h, 0.5);
     shot(&mut h, "agents-01-top-tabs");
     h.get_by_label_contains("Agents ·");
+    assert_eq!(h.query_all_by_label("Agent status Permission").count(), 2, "Claude's permission prompt and Prisma Code's confirm");
 
     // Vertical rows, then the popover of the session asking for permission.
     layout(|l| l.tab_position = TabPosition::Sidebar);

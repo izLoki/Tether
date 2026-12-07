@@ -170,7 +170,7 @@ fn publish(snap: Snapshot) {
 }
 
 /// Launchers whose command line tells which agent they run.
-fn needs_cmd(name: &str) -> bool {
+pub(crate) fn needs_cmd(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     let stem = n.strip_suffix(".exe").unwrap_or(&n);
     matches!(stem, "node" | "bun" | "deno" | "python" | "python3" | "py" | "pythonw" | "uv" | "uvx")

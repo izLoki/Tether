@@ -1,5 +1,6 @@
 //! Agent marks shared by the activity strip, launch cards and session rows. Claude's
-//! starburst is painted; Codex uses the OpenAI blossom from its official desktop app.
+//! starburst and Prisma Code's prism are painted; Codex uses the OpenAI blossom from its
+//! official desktop app.
 //! The bundled SVG is rendered at the display's pixel scale and tinted for the theme.
 
 use std::f32::consts::{PI, TAU};
@@ -11,6 +12,9 @@ use crate::theme;
 
 /// Claude's terracotta orange (#D97757).
 pub const CLAUDE_ORANGE: Color32 = Color32::from_rgb(0xD9, 0x77, 0x57);
+/// Prisma's aqua (#22D3EE), for dark themes; light themes get a deeper teal.
+pub const PRISMA_AQUA: Color32 = Color32::from_rgb(0x22, 0xD3, 0xEE);
+const PRISMA_TEAL: Color32 = Color32::from_rgb(0x08, 0x91, 0xB2);
 /// Rays of the Claude starburst (alternating long / short).
 const CLAUDE_RAYS: usize = 10;
 
@@ -20,6 +24,7 @@ pub fn color(kind: AgentKind) -> Color32 {
         AgentKind::Claude => CLAUDE_ORANGE,
         // Neutral like the brand mark; the text colour reads in light and dark themes.
         AgentKind::Codex => theme::text(),
+        AgentKind::Prisma => prisma_color(theme::surface()),
         _ => theme::hue_color(kind.hue()),
     }
 }
@@ -32,6 +37,7 @@ pub fn paint(p: &Painter, rect: Rect, kind: AgentKind, alpha: f32) {
     match kind {
         AgentKind::Claude => starburst(p, center, size * 0.5, c),
         AgentKind::Codex => codex_mark(p, center, size * 0.46, c),
+        AgentKind::Prisma => prism(p, center, size * 0.5, c),
         _ => sparkle(p, center, size * 0.5, c),
     }
 }
@@ -50,6 +56,28 @@ fn starburst(p: &Painter, center: Pos2, radius: f32, c: Color32) {
         p.add(Shape::convex_polygon(pts, c, Stroke::NONE));
     }
     p.circle_filled(center, radius * 0.2, c);
+}
+
+/// Prisma's aqua on a dark background, the deeper teal on a light one.
+fn prisma_color(background: Color32) -> Color32 {
+    let luma = 0.299 * f32::from(background.r()) + 0.587 * f32::from(background.g()) + 0.114 * f32::from(background.b());
+    if luma > 150.0 { PRISMA_TEAL } else { PRISMA_AQUA }
+}
+
+/// Prisma Code's mark: a cut prism seen from the front, its ridge left of centre so the
+/// lit face is narrow and the shaded one wide, with a facet under the girdle.
+fn prism(p: &Painter, center: Pos2, radius: f32, c: Color32) {
+    let at = |x: f32, y: f32| center + Vec2::new(x, y) * radius;
+    let (top, bottom) = (at(0.0, -0.95), at(0.0, 0.95));
+    let (left, right) = (at(-0.82, -0.12), at(0.82, -0.12));
+    let ridge = at(-0.22, -0.12);
+    let face = |pts: [Pos2; 3], alpha: f32| {
+        p.add(Shape::convex_polygon(pts.to_vec(), c.gamma_multiply(alpha), Stroke::NONE));
+    };
+    face([top, left, ridge], 1.0);
+    face([top, ridge, right], 0.62);
+    face([left, bottom, ridge], 0.78);
+    face([ridge, bottom, right], 0.42);
 }
 
 /// The actual brand mark, shared by the activity strip, session rows and launch cards.
@@ -103,5 +131,28 @@ mod tests {
             assert!(color(k).a() > 0, "{k:?}");
         }
         assert_eq!(color(AgentKind::Claude), CLAUDE_ORANGE);
+    }
+
+    /// The "+" menu writes the glyph as text, so it has to be in the bundled fonts
+    /// (most geometric shapes are not: a missing one shows as an empty box).
+    #[test]
+    fn prisma_glyph_is_in_the_bundled_fonts_and_its_own() {
+        let ctx = egui::Context::default();
+        let mut known = false;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            known = ui.fonts_mut(|f| f.has_glyphs(&egui::FontId::proportional(13.0), AgentKind::Prisma.glyph()));
+        });
+        out.textures_delta.clear();
+        assert!(known, "Prisma Code's glyph is not in the bundled fonts");
+        let mut others = AgentKind::ALL.into_iter().filter(|k| *k != AgentKind::Prisma);
+        assert!(others.all(|k| k.glyph() != AgentKind::Prisma.glyph() && color(k) != color(AgentKind::Prisma)), "glyph and colour are its own");
+    }
+
+    #[test]
+    fn prisma_is_aqua_on_dark_and_teal_on_light() {
+        assert_eq!(prisma_color(Color32::from_rgb(0x12, 0x14, 0x18)), PRISMA_AQUA);
+        assert_eq!(prisma_color(Color32::WHITE), PRISMA_TEAL);
+        // Neither Claude's orange nor the neutral Codex mark.
+        assert!(PRISMA_AQUA.b() > PRISMA_AQUA.r() && PRISMA_TEAL.b() > PRISMA_TEAL.r());
     }
 }

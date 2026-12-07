@@ -48,6 +48,9 @@ pub struct Usage {
     pub subprocs_busy: bool,
     /// Current working directory of the shell or foreground child process.
     pub cwd: Option<String>,
+    /// An interpreter (node, python, ...) runs in the tree: an agent started as a
+    /// script we could not recognise would be one of these.
+    pub launcher: bool,
 }
 
 impl Usage {
@@ -139,6 +142,7 @@ impl Table {
             agent: agent_row.and_then(|r| r.agent),
             subprocs_busy,
             cwd,
+            launcher: rows.iter().any(|r| super::needs_cmd(&r.name)),
         })
     }
 }
