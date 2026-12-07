@@ -92,7 +92,9 @@ fn color_capabilities_and_ansi_survive_the_real_pty() {
     let text = screen.contents();
     assert!(text.contains("CAPS:xterm-256color:truecolor:3:"), "{text}");
     assert!(!text.contains("CAPS:xterm-256color:truecolor:3:1"), "NO_COLOR leaked from the GUI process");
-    assert!(text.contains(&format!("CWD:{}", cwd.display())), "{text}");
+    // The shell may report the folder through another spelling of the same path (an 8.3 short name in the
+    // temp root, as on CI runners), so the folder is compared, not the whole string.
+    assert!(text.lines().any(|line| line.starts_with("CWD:") && line.trim_end().ends_with(r"\Project with spaces")), "{text}");
     let color_at = |needle: &str| {
         for row in 0..24 {
             let line = screen.contents_between(row, 0, row, 200);
