@@ -243,32 +243,36 @@ pub fn apply_commands(dock: &mut DockState<Tab>, rt: &tokio::runtime::Handle, ct
     }
 }
 
-/// Focuses the editor already showing the file, else joins the leaf holding other editors,
-/// else opens it below the whole workspace when already split (or to the right of a single pane).
+/// Focuses the editor already showing the file; otherwise the file joins the pane that
+/// already holds editors, or opens below the host's file browser (`editor_place`).
 fn place_editor(dock: &mut DockState<Tab>, doc: EditorDoc, rt: &tokio::runtime::Handle, ctx: &egui::Context) {
+    use super::editor_place::{self, Role, Spot};
     if let Some(path) = dock.find_tab_from(|t| t.edits(doc.profile.id, &doc.remote_path)) {
         let _ = dock.set_active_tab(path);
         dock.set_focused_node_and_surface(path.node_path());
         return;
     }
+    let host = doc.profile.id;
+    let spot = editor_place::spot(dock, |t: &Tab| match &t.body {
+        TabBody::Editor(_) => Role::Editor { same_host: t.profile.id == host },
+        TabBody::Sftp(_) if t.profile.id == host => Role::Browser,
+        TabBody::Terminal(_) if t.linked_sftp.is_some() && t.profile.id == host => Role::Browser,
+        _ => Role::Other,
+    });
     let tab = Tab::new(doc.profile.clone(), TabBody::Editor(Box::new(EditorView::new(doc, rt.clone(), ctx.clone()))));
-    if let Some(path) = dock.find_tab_from(Tab::is_editor)
-        && let Ok(leaf) = dock.leaf_mut(path.node_path())
-    {
-        leaf.append_tab(tab);
-        dock.set_focused_node_and_surface(path.node_path());
-        return;
-    }
-    if dock.main_surface().root_node().is_some_and(Node::is_parent) {
-        let [_, new] = dock.main_surface_mut().split_below(egui_dock::NodeIndex::root(), 0.5, vec![tab]);
-        dock.set_focused_node_and_surface(egui_dock::NodePath { surface: egui_dock::SurfaceIndex::main(), node: new });
-        return;
-    }
-    match dock.focused_leaf() {
-        Some(path) => {
-            dock.split(path, Split::Right, 0.5, Node::leaf_with(vec![tab]));
+    match spot {
+        Spot::Join(path) => match dock.leaf_mut(path) {
+            Ok(leaf) => {
+                leaf.append_tab(tab);
+                dock.set_focused_node_and_surface(path);
+            }
+            Err(_) => dock.push_to_focused_leaf(tab),
+        },
+        Spot::Below(path) => {
+            let [_, new] = dock.split(path, Split::Below, editor_place::BROWSER_FRACTION, Node::leaf_with(vec![tab]));
+            dock.set_focused_node_and_surface(egui_dock::NodePath { surface: path.surface, node: new });
         }
-        None => dock.push_to_focused_leaf(tab),
+        Spot::Focused => dock.push_to_focused_leaf(tab),
     }
 }
 
