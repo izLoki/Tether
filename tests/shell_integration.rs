@@ -78,7 +78,15 @@ fn shift_enter_inserts_a_line_and_clear_removes_old_blocks() {
     handle.send(b"echo second_line\r".to_vec());
     wait_for(&handle, "multiline command", |b| !done(b).is_empty());
     let command = blocks(&handle).into_iter().find(|b| b.phase == Phase::Done).unwrap().command.unwrap();
+    // bash reports the command through BASH_COMMAND, which holds one simple command of the two lines, so
+    // there the second line is checked by its output.
+    #[cfg(windows)]
     assert!(command.contains("first_line") && command.contains("second_line") && command.contains('\n'), "{command:?}");
+    #[cfg(unix)]
+    {
+        assert!(command.contains("first_line"), "{command:?}");
+        wait_for(&handle, "second line output", |_| screen_text(&handle).lines().any(|l| l.trim() == "second_line"));
+    }
     #[cfg(windows)]
     handle.send(b"cls\r".to_vec());
     #[cfg(unix)]
