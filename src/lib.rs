@@ -5,6 +5,7 @@ pub mod agents;
 pub mod app;
 pub mod commands;
 pub mod crashlog;
+pub mod editor;
 pub mod folders;
 pub mod fonts;
 pub mod import;

@@ -537,8 +537,11 @@ impl TetherApp {
     // ---- frame --------------------------------------------------------------------
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // While the text editor has keyboard focus its keys win over app shortcuts.
+        let editor = keybindings::EditorShadow::current(ctx);
         for a in Action::ALL {
-            if palette_ui::is_global(a) && keybindings::consume(ctx, a) {
+            let hidden = editor.as_ref().is_some_and(|e| keybindings::binding(a).is_some_and(|b| e.hides(&b)));
+            if palette_ui::is_global(a) && !hidden && keybindings::consume(ctx, a) {
                 self.run_action(a, ctx);
             }
         }
@@ -790,7 +793,7 @@ impl TetherApp {
                                 profile: profile.clone(),
                                 remote_path,
                                 bytes,
-                                sftp: sftp.clone(),
+                                sftp: Some(sftp.clone()),
                                 pipeline_kb,
                             })));
                         }

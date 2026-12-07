@@ -12,6 +12,7 @@ pub mod detach;
 pub mod detach_geom;
 pub mod dir_cache;
 pub mod editor;
+pub mod editor_find;
 pub mod editor_place;
 pub mod editor_tab;
 pub mod file_icons;

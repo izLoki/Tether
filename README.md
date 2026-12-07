@@ -14,6 +14,7 @@ A personal project: the split-pane workspace of Termius plus the SFTP speed of B
 - **Key manager**: generate, import and export keys, add or change a passphrase, and install a key on a server in one click.
 - **SFTP that remembers**: each host reopens in its last folder, and *Go to terminal folder* follows the shell next to it.
 - **Secure by default**: secrets live in the OS credential store, host keys are trusted on first use, and tether refuses to connect if a host key changes.
+- **Built-in editor**: remote files open in an editor with VS Code's keyboard editing: multiple cursors, find and replace with regular expressions, line commands, comment toggling. See [docs/editor.md](docs/editor.md).
 - **Customisable**: themes, and every shortcut can be rebound (*Settings → Keyboard*).
 
 ### Terminal and agent shortcuts

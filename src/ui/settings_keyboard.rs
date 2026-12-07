@@ -56,7 +56,7 @@ pub fn show(ui: &mut Ui, s: &mut Settings, st: &mut KeyboardState, card_gap: f32
     }
     ui.add_space(card_gap);
     w::card(ui, None, |ui| {
-        w::row(ui, "Reset all shortcuts", "Back to the defaults listed in the README", |ui| {
+        w::row(ui, "Reset all shortcuts", "Back to the defaults listed in the README and docs/editor.md", |ui| {
             if w::ghost_button(ui, "Reset all", theme::text()).clicked() {
                 s.keybindings.clear();
                 st.note = None;
@@ -99,6 +99,26 @@ fn row(ui: &mut Ui, s: &mut Settings, st: &mut KeyboardState, action: Action) {
     {
         ui.label(RichText::new(note).size(11.5).color(theme::warn()));
     }
+    if let Some(note) = overlap_note(s, action) {
+        ui.label(RichText::new(note).size(11.5).color(theme::text_faint()));
+    }
+}
+
+/// Says which shortcut of the other table (text editor vs the rest of the app) shares
+/// this row's keys: the editor's wins while the editor has keyboard focus.
+fn overlap_note(s: &Settings, action: Action) -> Option<String> {
+    let first = effective(s, action)?.first();
+    let others: Vec<&str> =
+        Action::ALL.into_iter().filter(|a| !a.clashes_with(action) && effective(s, *a).is_some_and(|b| b.first() == first)).map(|a| a.title()).collect();
+    if others.is_empty() {
+        return None;
+    }
+    let names = others.join("”, “");
+    Some(if action.group() == Group::Editor {
+        format!("Also “{names}”: this one wins while the text editor has focus")
+    } else {
+        format!("Also “{names}” in the text editor, which wins while the editor has focus")
+    })
 }
 
 /// Reads this frame's key presses into the action being recorded.
@@ -133,7 +153,8 @@ fn record(ui: &mut Ui, s: &mut Settings, st: &mut KeyboardState) {
 
 /// Gives `binding` to `action`, unbinding any other action that had it.
 fn assign(s: &mut Settings, action: Action, binding: Binding) -> Option<(Action, String)> {
-    let taken: Vec<Action> = Action::ALL.into_iter().filter(|a| *a != action && effective(s, *a).as_ref() == Some(&binding)).collect();
+    let taken: Vec<Action> =
+        Action::ALL.into_iter().filter(|a| *a != action && a.clashes_with(action) && effective(s, *a).as_ref() == Some(&binding)).collect();
     for other in &taken {
         set(s, *other, None);
     }
