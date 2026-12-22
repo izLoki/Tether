@@ -1,8 +1,9 @@
 //! Restarts Tether when the graphics stack dies under it.
 //!
-//! A driver reset, sleep/resume or a monitor going away can lose the GPU device. wgpu reports
-//! that silently and `egui-wgpu` then panics on its next staging buffer; eframe cannot rebuild
-//! the device in place. The crash hook starts a new process, which reopens the last session.
+//! A driver reset, sleep/resume or a monitor going away can lose the GPU device. The patched
+//! `egui-wgpu` (`vendor/egui-wgpu`) rebuilds it in place and sessions keep running. This is the
+//! fallback for when that fails: the crash hook starts a new process, which reopens the last
+//! session.
 
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,7 +15,14 @@ const FLAG: &str = "--recovered";
 const MIN_UPTIME_SECS: u64 = 60;
 
 /// Panics caused by the display or GPU going away, matched against the panic message.
-const DISPLAY_LOSS: [&str; 2] = ["Failed to create staging buffer", "Invalid monitor handle"];
+const DISPLAY_LOSS: [&str; 6] = [
+    "GPU recovery failed",
+    "Failed to create staging buffer",
+    "Invalid monitor handle",
+    "Error in Device::poll",
+    "Error in Surface::",
+    "The surface isn't supported by this adapter",
+];
 
 fn is_display_loss(message: &str) -> bool {
     DISPLAY_LOSS.iter().any(|m| message.contains(m))

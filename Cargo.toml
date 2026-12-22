@@ -1,6 +1,6 @@
 [package]
 name = "tether"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 rust-version = "1.95"
 description = "Native SSH + SFTP workspace: split terminals and a pipelined SFTP engine in one window"
@@ -51,6 +51,10 @@ unicode-width = "0.2"
 
 [dev-dependencies]
 egui_kittest = { version = "0.36", features = ["eframe", "wgpu", "snapshot"] }
+
+# Upstream 0.36.2 plus recovery from a lost GPU device (see vendor/egui-wgpu/TETHER.md).
+[patch.crates-io]
+egui-wgpu = { path = "vendor/egui-wgpu" }
 
 [profile.release]
 opt-level = 3
