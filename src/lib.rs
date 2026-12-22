@@ -19,6 +19,7 @@ pub mod platform;
 pub mod procmon;
 pub mod profile;
 pub mod pty;
+pub mod recovery;
 pub mod remote_edit;
 pub mod repaint;
 pub mod settings;

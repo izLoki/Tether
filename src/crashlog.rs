@@ -27,9 +27,14 @@ pub fn install() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let backtrace = std::backtrace::Backtrace::force_capture();
-        let report = format_panic_report(info, &backtrace.to_string());
+        let mut report = format_panic_report(info, &backtrace.to_string());
         let dir = crate::app::config_dir();
         let _ = write_report_to_dir(&dir, &report);
+        // Logged first: the relaunched process reads `last_crash.txt` as soon as it starts.
+        if let Some(line) = crate::recovery::relaunch_after_panic(&panic_payload_message(info)) {
+            report = format!("{line}\n\n");
+            let _ = append_to_log(&dir, &report);
+        }
         prev(info);
     }));
 }
@@ -104,13 +109,17 @@ fn write_report_to_dir(dir: &Path, report: &str) -> std::io::Result<()> {
         let prev = dir.join("crash.prev.log");
         let _ = fs::rename(&log, prev);
     }
-    let mut file = OpenOptions::new().create(true).append(true).open(&log)?;
-    file.write_all(report.as_bytes())?;
-    file.flush()?;
+    append_to_log(dir, report)?;
 
     let last = dir.join("last_crash.txt");
     fs::write(last, report.as_bytes())?;
     Ok(())
+}
+
+fn append_to_log(dir: &Path, text: &str) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().create(true).append(true).open(dir.join("crash.log"))?;
+    file.write_all(text.as_bytes())?;
+    file.flush()
 }
 
 fn extract_summary(report: &str) -> String {

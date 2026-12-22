@@ -133,6 +133,22 @@ fn capture_node<T>(tree: &Tree<T>, idx: NodeIndex, spec: impl Fn(&T) -> Option<T
     }
 }
 
+/// Adds tabs living outside the main surface (detached or minimized) to the first pane, so
+/// that a restore brings them back docked.
+pub fn with_extra(layout: Option<Layout<TabSpec>>, extra: Vec<TabSpec>) -> Option<Layout<TabSpec>> {
+    if extra.is_empty() {
+        return layout;
+    }
+    Some(match layout {
+        None => Layout::Leaf(extra),
+        Some(Layout::Leaf(tabs)) => Layout::Leaf(tabs.into_iter().chain(extra).collect()),
+        Some(Layout::Split { side_by_side, fraction, first, second }) => {
+            let first = with_extra(Some(*first), extra).map(Box::new)?;
+            Layout::Split { side_by_side, fraction, first, second }
+        }
+    })
+}
+
 /// Rebuilds a dock, dropping tabs `make` rejects and collapsing emptied splits.
 pub fn rebuild<T>(layout: &Layout<TabSpec>, make: &mut impl FnMut(&TabSpec) -> Option<T>) -> DockState<T> {
     let Some(mut built) = prune(layout, make) else { return DockState::new(Vec::new()) };
@@ -264,6 +280,16 @@ mod tests {
         let rebuilt = rebuild(&layout, &mut |s| (s.kind == TabKind::Terminal).then(|| s.clone()));
         assert_eq!(rebuilt.iter_all_tabs().count(), 3);
         assert!(matches!(capture(&rebuilt, |t| Some(t.clone())).unwrap(), Layout::Split { side_by_side: false, .. }));
+    }
+
+    #[test]
+    fn extra_tabs_join_the_first_pane() {
+        let (id, dock) = sample();
+        let layout = capture(&dock, |t| Some(t.clone())).unwrap();
+        let merged = with_extra(Some(layout.clone()), vec![spec(id, TabKind::Sftp)]).unwrap();
+        assert_eq!(merged.tabs().len(), layout.tabs().len() + 1);
+        assert_eq!(with_extra(None, vec![spec(id, TabKind::Terminal)]), Some(Layout::Leaf(vec![spec(id, TabKind::Terminal)])));
+        assert_eq!(with_extra(Some(layout.clone()), Vec::new()), Some(layout));
     }
 
     #[test]

@@ -183,6 +183,11 @@ impl TetherApp {
         })
     }
 
+    /// Reopens the tabs that were open when the previous process died.
+    pub fn restore_last_session(&mut self, ctx: &egui::Context) {
+        self.restore_workspace(LAST_SESSION, ctx);
+    }
+
     // ---- opening sessions -------------------------------------------------------
 
     /// Whether connecting needs a password / passphrase the user hasn't stored.
@@ -441,6 +446,12 @@ impl TetherApp {
         workspace::capture(&self.dock, |t: &Tab| t.is_persistable().then(|| t.spec()))
     }
 
+    /// What "Last session" keeps: the main layout plus detached and minimized tabs.
+    fn session_specs(&self) -> Option<workspace::Layout<workspace::TabSpec>> {
+        let extra = self.detached.tabs().chain(self.mini_dock.tabs()).filter(|t| t.is_persistable()).map(|t| t.spec()).collect();
+        workspace::with_extra(self.layout_specs(), extra)
+    }
+
     /// Saved layouts as the sidebar shows them (tab count and host names).
     fn workspace_infos(&self) -> Vec<WorkspaceInfo> {
         self.workspaces
@@ -517,7 +528,7 @@ impl TetherApp {
         let layout: Vec<workspace::TabSpec> = self.all_tabs().map(|t| t.spec()).collect();
         if layout != self.last_layout {
             if !layout.is_empty() {
-                let _ = self.workspaces.put(LAST_SESSION.into(), self.layout_specs());
+                let _ = self.workspaces.put(LAST_SESSION.into(), self.session_specs());
             }
             self.last_layout = layout;
         }
@@ -943,7 +954,7 @@ impl eframe::App for TetherApp {
 
     /// Ends every shell (and what it started) instead of leaving them orphaned.
     fn on_exit(&mut self) {
-        if let Some(specs) = self.layout_specs() {
+        if let Some(specs) = self.session_specs() {
             let _ = self.workspaces.put(LAST_SESSION.into(), Some(specs));
         }
         for tab in self.all_tabs() {
